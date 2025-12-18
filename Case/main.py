@@ -32,12 +32,13 @@ enforcement_cases = collect_cases_for_country(
     args.country, screenshot_path, search_query
 )
 
+sector = False  # Sector별 구분도 확인 필요 시
 if len(enforcement_cases) == 0:
     print("No cases matching the conditions!")
     sys.exit("종료")
 else:
     out_name = f"{args.country.strip().upper().replace(' ', '_')}_{search_query}.csv"
-    write_cases_to_csv(out_name, enforcement_cases)
+    write_cases_to_csv(out_name, cases=enforcement_cases, include_sector=sector)
 
 # -----------------------------------------
 # Step 2. Statistics by article
@@ -54,7 +55,7 @@ print("5) 나라 + 년도 + 조항별")
 print("6) 조항별 링크")
 mode = input("번호 입력: ").strip() or "1"
 
-enforcement_statics_df, enforcement_statics_path = run_article_analysis(df, mode)
+enforcement_statics_df, enforcement_statics_path = run_article_analysis(df, mode, sector)
 
 if (mode != "6"):
     sys.exit("종료")

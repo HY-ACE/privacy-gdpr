@@ -367,6 +367,7 @@ def summarize_by_fine_range(df, art_col, fine_col, output_path, step = 10000) ->
 def run_article_analysis(
     df,
     mode: str,
+    include_sector,
 ):
     out_dir  = Path("./Case"); out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -435,14 +436,17 @@ def run_article_analysis(
     elif mode == "6":
         # 조항별 링크
         out_path = out_dir / "article_links.csv"
-        sector_col = "Sector"
+        if include_sector:
+            group = ["Sector"]
+        else: 
+            group = [] 
         link_col = "Source"
 
         counts_df = count_by_multi_group(
             df,
             art_col,
             out_path,
-            group_cols=[sector_col],
+            group_cols=group,
             source_col=link_col
         )
 

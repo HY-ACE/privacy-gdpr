@@ -194,8 +194,11 @@ def collect_cases_for_country(country_id: str,
 # 함수: write_cases_to_csv
 # 기능: 수집한 처벌 사례를 CSV로 저장
 # -----------------------------------------
-def write_cases_to_csv(out_name, cases):
-    cols = ["ETid", "Country", "Date of Decision", "Fine", "Quoted Art.", "Source", "Sector"]
+def write_cases_to_csv(out_name, cases, include_sector=False):
+    cols = ["ETid", "Country", "Date of Decision", "Fine", "Quoted Art.", "Source"]
+    
+    if include_sector:
+        cols.insert(-1, "Sector")
 
     with open(out_name, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=cols)
@@ -209,14 +212,18 @@ def write_cases_to_csv(out_name, cases):
             else:
                 links_str = json.dumps([links], ensure_ascii=False) if links else "[]"
 
-            w.writerow({
+            row_dict = {
                 "ETid": row.get("ETid", ""),
                 "Country": row.get("Country", ""),
                 "Date of Decision": row.get("Date of Decision", ""),
                 "Fine": row.get("Fine (€) (raw)", ""),
                 "Quoted Art.": row.get("Quoted Art.", ""),
                 "Source": links_str,
-                "Sector": row.get("Sector", "")
-            })
+            }
+
+            if include_sector:
+                row_dict["Sector"] = row.get("Sector", "")
+
+            w.writerow(row_dict)
 
     print(f"[DONE] {len(cases)} rows written → {out_name}")
