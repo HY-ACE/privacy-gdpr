@@ -1,5 +1,6 @@
 from io import BytesIO
 import ast
+import random
 import time
 
 from PyPDF2 import PdfReader
@@ -172,8 +173,18 @@ def get_link_type(model, article, url):
     except requests.exceptions.RequestException:
         return "Link Request Failed", None, stop
 
+# ===========================================
+# Source의 모든 링크에서 랜덤 k개 링크 선택
+# ===========================================
+def select_with_index(src, random_select, k):
+    indexed = list(enumerate(src))
+    
+    if random_select:
+        indexed = random.sample(indexed, min(len(indexed), k))
+    # else:
+    #     모든 링크 사용 (아무 처리 안 함)
 
-
+    return indexed
 
 # ===========================================
 # 기능: LLM 사례 추출 요청
@@ -183,6 +194,8 @@ def llm_request_with_links(
     targets: list,
     model,
     out_path,
+    random_pick=False,
+    k=10,
 ):
     # 1. 조항 필터링 + Source 파싱
     filtered = filter_quoted_art(df, targets)
@@ -192,7 +205,16 @@ def llm_request_with_links(
     #print(filtered)
 
     # 2. Source explode (1행 = 1링크)
-    filtered_df = filtered.explode("Source").reset_index(drop=True)
+    filtered["tmp"] = filtered["Source"].apply(
+        lambda x: select_with_index(x, random_select=random_pick, k=k)
+    )
+
+    filtered = filtered.explode("tmp").reset_index(drop=True)
+    filtered[["Select Source", "Source"]] = filtered["tmp"].apply(pd.Series)
+    filtered_df = filtered.drop(columns="tmp")
+
+    # 1부터 시작하는 인덱스
+    filtered_df["Select Source"] += 1  
 
     '''
     # =================================================

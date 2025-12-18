@@ -56,6 +56,9 @@ mode = input("번호 입력: ").strip() or "1"
 
 enforcement_statics_df, enforcement_statics_path = run_article_analysis(df, mode)
 
+if (mode != "6"):
+    sys.exit("종료")
+
 # -----------------------------------------
 # Step 3. Request for concrete cases from LLM
 # -----------------------------------------
@@ -79,4 +82,11 @@ targets = [
     "Art. 7", 
 ]
 
-llm_request_with_links(enforcement_statics_df, targets, model, out_path)
+llm_request_with_links(
+    enforcement_statics_df, 
+    targets, 
+    model, 
+    out_path, 
+    random_pick=True, 
+    k=10,
+)
