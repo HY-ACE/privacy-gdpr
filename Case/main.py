@@ -13,6 +13,24 @@ from analyseCase import read_csv_with_encodings, run_article_analysis
 from crawlEnforcement import collect_cases_for_country, write_cases_to_csv
 
 # -----------------------------------------
+# Step 0. Set Crawling and Statistical Conditions
+# -----------------------------------------
+model_name = "gemini-2.5-flash"
+search_query = "app consent"
+sector = False  # Sector별 구분도 확인 필요 시
+random_opt = True
+random_link = 10
+
+# 원하는 조항으로 변경
+targets = [
+    "Art. 6",
+    "Art. 6 (1)",
+    "Art. 6 (1) a)",
+    "Art. 7", 
+]
+
+
+# -----------------------------------------
 # Step 1. Crawl from GDPR Enforcement Tracker
 # -----------------------------------------
 ap = argparse.ArgumentParser()
@@ -27,12 +45,10 @@ if args.screenshot.strip() == "auto":
 else:
     screenshot_path = args.screenshot if args.screenshot.strip() else None
 
-search_query = "app consent"
 enforcement_cases = collect_cases_for_country(
     args.country, screenshot_path, search_query
 )
 
-sector = False  # Sector별 구분도 확인 필요 시
 if len(enforcement_cases) == 0:
     print("No cases matching the conditions!")
     sys.exit("종료")
@@ -68,26 +84,17 @@ api_key = os.getenv("GOOGLE_API_KEY")
 
 genai.configure(api_key=api_key)
 
-model_name = "gemma-3-27b-it"
 model = genai.GenerativeModel(f"models/{model_name}")
 
 date_str = datetime.now().strftime("%Y%m%d-%H%M%S")
 
 out_path = Path(f"./Case/{model_name}_{date_str}_app consent.xlsx")
 
-# 원하는 조항으로 변경할 것!
-targets = [
-    "Art. 6",
-    "Art. 6 (1)",
-    "Art. 6 (1) a)",
-    "Art. 7", 
-]
-
 llm_request_with_links(
     enforcement_statics_df, 
     targets, 
     model, 
     out_path, 
-    random_pick=True, 
-    k=10,
+    random_pick=random_opt, 
+    k=random_link,
 )
