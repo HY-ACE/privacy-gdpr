@@ -68,13 +68,13 @@ def parse_source_to_list(df):
 # ===========================================
 # 각 링크 타입 검사 
 # ===========================================
-def get_link_type(model, article, url):
-    stop = 0
+def get_link_type(url):
+    request_success = 0
 
     if pd.isna(url):        
-        return "unknown", None, stop
+        return "unknown", None, request_success
     if not url.startswith(("http://", "https://")):
-        return "Not a URL", None, stop
+        return "Not a URL", None, request_success
 
     try:
         headers = {
@@ -98,80 +98,29 @@ def get_link_type(model, article, url):
                 page_text = ""
                 for page in reader.pages:
                     page_text += page.extract_text() + "\n"
+                    request_success = 1
             except Exception as e:
                 print("PDF 파싱 실패:", e)
-                llm_text = "PDF 파싱 실패"
-                return type, llm_text, stop
+                page_text = "PDF 파싱 실패"
         elif "html" in content_type:
             type = "HTML"
             try:
                 soup = BeautifulSoup(response.text, "html.parser")
                 # page_title = soup.title.string.strip() if soup.title else "제목 없음"
                 page_text = soup.get_text(separator="\n")
+                request_success = 1
             except Exception as e:
                 print(f"[HTML 처리 오류] {url} : {e}")
-                llm_text = "HTML 처리 오류"
-                return type, llm_text, stop      
+                page_text = "HTML 처리 오류"
         elif content_type:
             type = f"Other ({content_type})"
-            llm_text = f"지원하지 않는 콘텐츠 타입: {content_type}"
-            return type, llm_text, stop
+            page_text = f"지원하지 않는 콘텐츠 타입: {content_type}"
         else:
             type = "Unknown"
-            llm_text = "콘텐츠 타입을 알 수 없음"
-            return type, llm_text, stop
-
-        prompt = f"""
-            Output rules:
-            1. Do not use Markdown and the following characters: # * - _ `
-            2. Do not use bullet lists or any symbols at line starts.
-            3. Do not create titles, headings, or indentation.
-            4. Output only plain sentences and numbering.
-
-            Summary format rules:
-            1) (Short phrase summarizing the violation)
-            Explicit non-compliance examples and detailed explanation
-            
-            2) ...
-
-            (Number the items according to the number of explicit non-compliance examples)
-
-            Add this sentence at the end:
-            In summary, in an app, this may appear as '(representative violation type 1), (representative violation type 2)'.
-
-            Based on the PDF/HTML text below, summarize in english only explicit non-compliance examples related to GDPR {article}.
-
-            ==== Text ====
-            {page_text}
-
-            """
-            
-        MAX_CHARS = 17000
-        safe_prompt = prompt[:MAX_CHARS]
-
-        try:
-            llm_response = model.generate_content(safe_prompt)
-            llm_text = getattr(llm_response, "text", None)
-        except Exception as e:
-            stop = 0
-            #print("LLM 호출 실패!")
-            print("LLM 호출 실패:", e)
-            time.sleep(60)
-
-            # RPD(일일 최대 요청 수) 도달 시 쿼리 요청 중단
-            err_msg = str(e)
-            TARGET_QUOTA_ID = "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
-
-            if TARGET_QUOTA_ID in err_msg:  
-                stop = 1
-                llm_text = f"LLM 호출 실패: RPD(일일 최대 요청 수) 초과"
-            else:
-                llm_text = "LLM 호출 실패 - RPM(분당 최대 요청 수), TPM(분당 최대 입력 토큰 수) 혹은 기타 오류"
-
-        return type, llm_text, stop
-    
+            page_text = "콘텐츠 타입을 알 수 없음"
+        return type, page_text, request_success
     except requests.exceptions.RequestException:
-        return "Link Request Failed", None, stop
+        return "Link Request Failed", None, request_success
 
 # ===========================================
 # Source의 모든 링크에서 랜덤 k개 링크 선택
@@ -252,6 +201,7 @@ def llm_request_with_links(
     link_types = []
     llm_texts = []
 
+    stop = 0
     for i, (idx, row) in enumerate(filtered_df.iterrows(), start=1):
         #'''
         # 초기 1개 응답만 확인
@@ -263,9 +213,29 @@ def llm_request_with_links(
 
         print(f"[{i}/{total}] row {idx} 처리 중: {url}")
 
-        link_type, llm_text, stop = get_link_type(
-            model, article, url
-        )
+        link_type, page_text, success = get_link_type(url)
+        if success == 0:
+            llm_text = page_text
+        else:
+            try:
+                prompt = build_prompt(article, page_text)
+                #print(prompt)
+                llm_response = model.generate_content(prompt)
+                llm_text = getattr(llm_response, "text", None)
+            except Exception as e:
+                #print("LLM 호출 실패!")
+                print("LLM 호출 실패:", e)
+                time.sleep(60)
+
+                # RPD(일일 최대 요청 수) 도달 시 쿼리 요청 중단
+                err_msg = str(e)
+                TARGET_QUOTA_ID = "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+
+                if TARGET_QUOTA_ID in err_msg:  
+                    stop = 1
+                    llm_text = f"LLM 호출 실패: RPD(일일 최대 요청 수) 초과"
+                else:
+                    llm_text = "LLM 호출 실패 - RPM(분당 최대 요청 수), TPM(분당 최대 입력 토큰 수) 혹은 기타 오류"
 
         link_types.append(link_type)
         llm_texts.append(llm_text)
@@ -287,3 +257,37 @@ def llm_request_with_links(
     print(f"[DONE] {out_path} 파일 생성")
 
     return 
+
+# ===========================================
+# 프롬프트 설정
+# ===========================================
+def build_prompt(article, page_text):
+    prompt = f"""
+        Output rules:
+        1. Do not use Markdown and the following characters: # * - _ `
+        2. Do not use bullet lists or any symbols at line starts.
+        3. Do not create titles, headings, or indentation.
+        4. Output only plain sentences and numbering.
+
+        Summary format rules:
+        1) (Short phrase summarizing the violation)
+        Explicit non-compliance examples and detailed explanation
+        
+        2) ...
+
+        (Number the items according to the number of explicit non-compliance examples)
+
+        Add this sentence at the end:
+        In summary, in an app, this may appear as '(representative violation type 1), (representative violation type 2)'.
+
+        Based on the PDF/HTML text below, summarize in english only explicit non-compliance examples related to GDPR {article}.
+
+        ==== Text ====
+        {page_text}
+
+    """
+    
+    MAX_CHARS = 17000
+    safe_prompt = prompt[:MAX_CHARS]
+
+    return safe_prompt
