@@ -182,11 +182,11 @@ def select_with_index(
             print(f"[번역] row {idx} 처리 중: {url}")
             response = model.generate_content(prompt)
             translated = response.text
+
+            picked.append((idx, url, link_type, translated, success))
         except Exception as e:
             print("LLM 호출 실패:", e)
-            translated = "번역 실패!"
 
-        picked.append((idx, url, link_type, translated, success))
         if len(picked) >= k:
             break
 
