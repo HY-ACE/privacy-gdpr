@@ -2,6 +2,7 @@ from io import BytesIO
 import ast
 import random
 import time
+from typing import Optional
 
 from PyPDF2 import PdfReader
 import requests
@@ -195,37 +196,43 @@ def select_with_index(
 # 기능: LLM 사례 추출 요청
 # ===========================================
 def llm_request_with_links(
-    df: pd.DataFrame,
+    df: pd.DataFrame,                   # GDPR Enforcement Tracker 조항별 통계
     targets: list,
     model,
     out_path,
     random_pick=False,
     k=10,
+    excel_path: Optional[str] = None,   # 무작위 랜덤 링크 번역본 파일이 있을 경우
 ):
-    # 1. 조항 필터링 + Source 파싱
-    filtered = filter_quoted_art(df, targets)
-    filtered = parse_source_to_list(filtered)
+    if excel_path:
+        filtered_df = pd.read_excel(excel_path)
+    else:
+        # 1. 조항 필터링 + Source 파싱
+        filtered = filter_quoted_art(df, targets)
+        filtered = parse_source_to_list(filtered)
 
-    #print(filtered["Source"].apply(type).value_counts())  # Source 타입 확인
-    #print(filtered)
+        #print(filtered["Source"].apply(type).value_counts())  # Source 타입 확인
+        #print(filtered)
 
-    # 2. Source explode (1행 = 1링크)
-    filtered["tmp"] = filtered["Source"].apply(
-        lambda x: select_with_index(
-            x, 
-            random_select=random_pick, 
-            k=k,
-            model=model,
-            max_chars=200000,
+        # 2. Source explode (1행 = 1링크)
+        filtered["tmp"] = filtered["Source"].apply(
+            lambda x: select_with_index(
+                x, 
+                random_select=random_pick, 
+                k=k,
+                model=model,
+                max_chars=200000,
+            )
         )
-    )
 
-    filtered = filtered.explode("tmp").reset_index(drop=True)
-    filtered[["Select Source", "Source", "link_type", "page_text", "success"]] = filtered["tmp"].apply(pd.Series)
-    filtered_df = filtered.drop(columns="tmp")
+        filtered = filtered.explode("tmp").reset_index(drop=True)
+        filtered[["Select Source", "Source", "link_type", "page_text", "success"]] = filtered["tmp"].apply(pd.Series)
+        filtered_df = filtered.drop(columns="tmp")
 
-    # 1부터 시작하는 인덱스
-    filtered_df["Select Source"] += 1  
+        # 1부터 시작하는 인덱스
+        filtered_df["Select Source"] += 1  
+        
+        filtered_df.to_excel("./Case/output/translated.xlsx", index=False)
 
     '''
     # =================================================
@@ -253,6 +260,8 @@ def llm_request_with_links(
     )
     # =================================================
     '''
+
+    #print(filtered_df)
 
     total = len(filtered_df)
     print(f"총 {total}개 링크 타입 검사 시작")
