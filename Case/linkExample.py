@@ -107,7 +107,16 @@ def get_link_type(url):
             try:
                 soup = BeautifulSoup(response.text, "html.parser")
                 # page_title = soup.title.string.strip() if soup.title else "제목 없음"
+                for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+                    tag.decompose()        
                 page_text = soup.get_text(separator="\n")
+                
+                page_text = page_text.replace("\t", " ")
+                #page_text = re.sub(r"\s+", " ", page_text)
+                raw_lines = page_text.splitlines()
+                clean_lines= [line.strip() for line in raw_lines if line.strip()]  # 빈 줄 제거]
+                page_text = "\n".join(clean_lines)
+
                 request_success = 1
             except Exception as e:
                 print(f"[HTML 처리 오류] {url} : {e}")
@@ -124,16 +133,63 @@ def get_link_type(url):
 
 # ===========================================
 # Source의 모든 링크에서 랜덤 k개 링크 선택
+# max_chars를 넘지 않는 링크로 선택
 # ===========================================
-def select_with_index(src, random_select, k):
+def select_with_index(
+    src, 
+    random_select, 
+    k,
+    model,
+    max_chars,
+):
     indexed = list(enumerate(src))
     
     if random_select:
-        indexed = random.sample(indexed, min(len(indexed), k))
-    # else:
-    #     모든 링크 사용 (아무 처리 안 함)
+        random.shuffle(indexed)
+    
+    picked = []
+    max_trials = len(indexed)
+    tried = 0
 
-    return indexed
+    for idx, url in indexed:
+        if tried >= max_trials:
+            break
+        tried += 1
+
+        link_type, page_text, success = get_link_type(url)
+
+        # 요청 실패/텍스트 없음이면 제외
+        if success == 0 or not isinstance(page_text, str) or not page_text.strip():
+            continue
+
+        L = len(page_text)
+
+        # 너무 길면 제외(=교체)
+        if L > max_chars:
+            continue
+
+        # 영어 번역 요청
+        prompt = f"""
+        Translate the following text into clear, natural English.
+        Preserve the original meaning exactly.
+        Do not add explanations.
+
+        {page_text}
+        """
+
+        try:
+            print(f"[번역] row {idx} 처리 중: {url}")
+            response = model.generate_content(prompt)
+            translated = response.text
+        except Exception as e:
+            print("LLM 호출 실패:", e)
+            translated = "번역 실패!"
+
+        picked.append((idx, url, link_type, translated, success))
+        if len(picked) >= k:
+            break
+
+    return picked
 
 # ===========================================
 # 기능: LLM 사례 추출 요청
@@ -155,11 +211,17 @@ def llm_request_with_links(
 
     # 2. Source explode (1행 = 1링크)
     filtered["tmp"] = filtered["Source"].apply(
-        lambda x: select_with_index(x, random_select=random_pick, k=k)
+        lambda x: select_with_index(
+            x, 
+            random_select=random_pick, 
+            k=k,
+            model=model,
+            max_chars=200000,
+        )
     )
 
     filtered = filtered.explode("tmp").reset_index(drop=True)
-    filtered[["Select Source", "Source"]] = filtered["tmp"].apply(pd.Series)
+    filtered[["Select Source", "Source", "link_type", "page_text", "success"]] = filtered["tmp"].apply(pd.Series)
     filtered_df = filtered.drop(columns="tmp")
 
     # 1부터 시작하는 인덱스
@@ -198,7 +260,6 @@ def llm_request_with_links(
     # 3. 링크별 요청 (LLM 호출)
     start = time.time()
 
-    link_types = []
     llm_texts = []
 
     stop = 0
@@ -210,10 +271,11 @@ def llm_request_with_links(
         #'''
         url = row["Source"]
         article = row["Quoted Art."]
+        page_text = row["page_text"]
+        success = row["success"]
 
         print(f"[{i}/{total}] row {idx} 처리 중: {url}")
 
-        link_type, page_text, success = get_link_type(url)
         if success == 0:
             llm_text = page_text
         else:
@@ -237,7 +299,6 @@ def llm_request_with_links(
                 else:
                     llm_text = "LLM 호출 실패 - RPM(분당 최대 요청 수), TPM(분당 최대 입력 토큰 수) 혹은 기타 오류"
 
-        link_types.append(link_type)
         llm_texts.append(llm_text)
 
         if stop == 1:
@@ -245,8 +306,7 @@ def llm_request_with_links(
             break
 
     # 4. 결과 반영
-    n = len(link_types)
-    filtered_df.loc[filtered_df.index[:n], "link_type"] = link_types
+    n = len(llm_texts)
     filtered_df.loc[filtered_df.index[:n], "llm_summary"] = llm_texts
 
     end = time.time()
