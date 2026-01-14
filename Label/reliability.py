@@ -3,7 +3,10 @@ from __future__ import annotations
 from typing import Iterable, List, Literal, Sequence, Set, Tuple, Union, Dict, Any, Optional
 from collections import defaultdict
 
+import krippendorff
+import numpy as np
 import pandas as pd
+from sklearn.metrics import cohen_kappa_score
 
 from labeling import build_from_df
 
@@ -197,6 +200,18 @@ if __name__ == "__main__":
         for sentence_mark in case
         for num in sentence_mark
     ]
+
+    article_label =  np.array([
+        flat_label_1,
+        flat_label_2
+    ])
+    
+    kappa = cohen_kappa_score(article_label[0], article_label[1])
+    alpha = krippendorff.alpha(article_label, level_of_measurement='nominal')
+
+    print(f"Cohen's kappa: {kappa:.10f}")
+    print(f"Krippendorff's alpha: {alpha:.10f}")
+
 
     # cohen's kappa
     print("\n")
