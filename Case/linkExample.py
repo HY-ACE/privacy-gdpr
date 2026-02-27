@@ -187,6 +187,13 @@ def select_with_index(
         except Exception as e:
             print("LLM 호출 실패:", e)
 
+            # RPD(일일 최대 요청 수) 도달 시 쿼리 요청 중단
+            err_msg = str(e)
+            TARGET_QUOTA_ID = "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+
+            if TARGET_QUOTA_ID in err_msg:  
+                break
+
         if len(picked) >= k:
             break
 
@@ -225,6 +232,12 @@ def llm_request_with_links(
             )
         )
 
+        print(filtered["tmp"])
+        print(filtered["tmp"].isna().all())
+        if filtered["tmp"].apply(lambda x: isinstance(x, list) and len(x) == 0).any():
+            print("LLM 요청 한도로 수행한 번역 없음")
+            return 
+
         filtered = filtered.explode("tmp").reset_index(drop=True)
         filtered[["Select Source", "Source", "link_type", "page_text", "success"]] = filtered["tmp"].apply(pd.Series)
         filtered_df = filtered.drop(columns="tmp")
@@ -233,6 +246,7 @@ def llm_request_with_links(
         filtered_df["Select Source"] += 1  
         
         filtered_df.to_excel("./Case/output/translated.xlsx", index=False)
+        print("[DONE] 번역 파일 저장")
 
     '''
     # =================================================
@@ -286,7 +300,7 @@ def llm_request_with_links(
         print(f"[{i}/{total}] row {idx} 처리 중: {url}")
 
         if success == 0:
-            llm_text = page_text
+            llm_text = " "
         else:
             try:
                 prompt = build_prompt(article, page_text)
@@ -332,31 +346,27 @@ def llm_request_with_links(
 # ===========================================
 def build_prompt(article, page_text):
     prompt = f"""
-        Output rules:
-        1. Do not use Markdown and the following characters: # * - _ `
-        2. Do not use bullet lists or any symbols at line starts.
-        3. Do not create titles, headings, or indentation.
-        4. Output only plain sentences and numbering.
-
-        Summary format rules:
-        1) (Short phrase summarizing the violation)
-        Explicit non-compliance examples and detailed explanation
+    Summary format rules:
+    1) (Short phrase summarizing the violation)
+    Related GDPR: Art. x, Art. x, ...
+    Full paragraph with related text: ...
+    Non-compliance explanation: (Briefly explain in one or two lines)
         
-        2) ...
+    2) ...
 
-        (Number the items according to the number of explicit non-compliance examples)
+    (Number the items according to the number of explicit non-compliance examples)
+    (Do not repeat the same paragraph. Combine all clauses related to that paragraph)
+    (Output the full paragraph in its entirety without using ellipses (...))
+    (Even if the clause is the same, distinguish and list them separately by number when they belong to different paragraphs)
 
-        Add this sentence at the end:
-        In summary, in an app, this may appear as '(representative violation type 1), (representative violation type 2)'.
+    Based on the PDF/HTML text below, summarize in explicit non-compliance examples related to GDPR Art. 5 (1) a), Art. 5 (1) c), Art. 6, Art. 6(1), Art. 13.
 
-        Based on the PDF/HTML text below, summarize in english only explicit non-compliance examples related to GDPR {article}.
-
-        ==== Text ====
-        {page_text}
+    ==== Text ====
+    {page_text}
 
     """
     
     MAX_CHARS = 17000
     safe_prompt = prompt[:MAX_CHARS]
 
-    return safe_prompt
+    return prompt
