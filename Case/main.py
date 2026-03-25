@@ -79,7 +79,7 @@ if (mode != "6"):
 # -----------------------------------------
 # Step 3. Request for concrete cases from LLM
 # -----------------------------------------
-load_dotenv("./Case/.env")  
+load_dotenv("./.env")  
 api_key = os.getenv("GOOGLE_API_KEY")
 
 genai.configure(api_key=api_key)
