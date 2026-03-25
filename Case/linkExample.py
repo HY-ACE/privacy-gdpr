@@ -2,6 +2,7 @@ from io import BytesIO
 import ast
 import random
 import time
+from typing import Optional
 
 from PyPDF2 import PdfReader
 import requests
@@ -107,7 +108,16 @@ def get_link_type(url):
             try:
                 soup = BeautifulSoup(response.text, "html.parser")
                 # page_title = soup.title.string.strip() if soup.title else "제목 없음"
+                for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+                    tag.decompose()        
                 page_text = soup.get_text(separator="\n")
+                
+                page_text = page_text.replace("\t", " ")
+                #page_text = re.sub(r"\s+", " ", page_text)
+                raw_lines = page_text.splitlines()
+                clean_lines= [line.strip() for line in raw_lines if line.strip()]  # 빈 줄 제거]
+                page_text = "\n".join(clean_lines)
+
                 request_success = 1
             except Exception as e:
                 print(f"[HTML 처리 오류] {url} : {e}")
@@ -124,46 +134,119 @@ def get_link_type(url):
 
 # ===========================================
 # Source의 모든 링크에서 랜덤 k개 링크 선택
+# max_chars를 넘지 않는 링크로 선택
 # ===========================================
-def select_with_index(src, random_select, k):
+def select_with_index(
+    src, 
+    random_select, 
+    k,
+    model,
+    max_chars,
+):
     indexed = list(enumerate(src))
     
     if random_select:
-        indexed = random.sample(indexed, min(len(indexed), k))
-    # else:
-    #     모든 링크 사용 (아무 처리 안 함)
+        random.shuffle(indexed)
+    
+    picked = []
+    max_trials = len(indexed)
+    tried = 0
 
-    return indexed
+    for idx, url in indexed:
+        if tried >= max_trials:
+            break
+        tried += 1
+
+        link_type, page_text, success = get_link_type(url)
+
+        # 요청 실패/텍스트 없음이면 제외
+        if success == 0 or not isinstance(page_text, str) or not page_text.strip():
+            continue
+
+        L = len(page_text)
+
+        # 너무 길면 제외(=교체)
+        if L > max_chars:
+            continue
+
+        # 영어 번역 요청
+        prompt = f"""
+        Translate the following text into clear, natural English.
+        Preserve the original meaning exactly.
+        Do not add explanations.
+
+        {page_text}
+        """
+
+        try:
+            print(f"[번역] row {idx} 처리 중: {url}")
+            response = model.generate_content(prompt)
+            translated = response.text
+
+            picked.append((idx, url, link_type, translated, success))
+        except Exception as e:
+            print("LLM 호출 실패:", e)
+
+            # RPD(일일 최대 요청 수) 도달 시 쿼리 요청 중단
+            err_msg = str(e)
+            TARGET_QUOTA_ID = "GenerateRequestsPerDayPerProjectPerModel-FreeTier"
+
+            if TARGET_QUOTA_ID in err_msg:  
+                break
+
+        if len(picked) >= k:
+            break
+
+    return picked
 
 # ===========================================
 # 기능: LLM 사례 추출 요청
 # ===========================================
 def llm_request_with_links(
-    df: pd.DataFrame,
+    df: pd.DataFrame,                   # GDPR Enforcement Tracker 조항별 통계
     targets: list,
     model,
     out_path,
     random_pick=False,
     k=10,
+    excel_path: Optional[str] = None,   # 무작위 랜덤 링크 번역본 파일이 있을 경우
 ):
-    # 1. 조항 필터링 + Source 파싱
-    filtered = filter_quoted_art(df, targets)
-    filtered = parse_source_to_list(filtered)
+    if excel_path:
+        filtered_df = pd.read_excel(excel_path)
+    else:
+        # 1. 조항 필터링 + Source 파싱
+        filtered = filter_quoted_art(df, targets)
+        filtered = parse_source_to_list(filtered)
 
-    #print(filtered["Source"].apply(type).value_counts())  # Source 타입 확인
-    #print(filtered)
+        #print(filtered["Source"].apply(type).value_counts())  # Source 타입 확인
+        #print(filtered)
 
-    # 2. Source explode (1행 = 1링크)
-    filtered["tmp"] = filtered["Source"].apply(
-        lambda x: select_with_index(x, random_select=random_pick, k=k)
-    )
+        # 2. Source explode (1행 = 1링크)
+        filtered["tmp"] = filtered["Source"].apply(
+            lambda x: select_with_index(
+                x, 
+                random_select=random_pick, 
+                k=k,
+                model=model,
+                max_chars=200000,
+            )
+        )
 
-    filtered = filtered.explode("tmp").reset_index(drop=True)
-    filtered[["Select Source", "Source"]] = filtered["tmp"].apply(pd.Series)
-    filtered_df = filtered.drop(columns="tmp")
+        print(filtered["tmp"])
+        print(filtered["tmp"].isna().all())
+        if filtered["tmp"].apply(lambda x: isinstance(x, list) and len(x) == 0).any():
+            print("LLM 요청 한도로 수행한 번역 없음")
+            return 
 
-    # 1부터 시작하는 인덱스
-    filtered_df["Select Source"] += 1  
+        filtered = filtered.explode("tmp").reset_index(drop=True)
+        filtered[["Select Source", "Source", "link_type", "page_text", "success"]] = filtered["tmp"].apply(pd.Series)
+        filtered_df = filtered.drop(columns="tmp")
+
+        # 1부터 시작하는 인덱스
+        filtered_df["Select Source"] += 1  
+        
+        filtered_df.to_excel("./Case/output/translated.xlsx", index=False)
+        print("[DONE] 번역 파일 저장")
 
     '''
     # =================================================
@@ -192,13 +275,14 @@ def llm_request_with_links(
     # =================================================
     '''
 
+    #print(filtered_df)
+
     total = len(filtered_df)
     print(f"총 {total}개 링크 타입 검사 시작")
 
     # 3. 링크별 요청 (LLM 호출)
     start = time.time()
 
-    link_types = []
     llm_texts = []
 
     stop = 0
@@ -210,12 +294,13 @@ def llm_request_with_links(
         #'''
         url = row["Source"]
         article = row["Quoted Art."]
+        page_text = row["page_text"]
+        success = row["success"]
 
         print(f"[{i}/{total}] row {idx} 처리 중: {url}")
 
-        link_type, page_text, success = get_link_type(url)
         if success == 0:
-            llm_text = page_text
+            llm_text = " "
         else:
             try:
                 prompt = build_prompt(article, page_text)
@@ -237,7 +322,6 @@ def llm_request_with_links(
                 else:
                     llm_text = "LLM 호출 실패 - RPM(분당 최대 요청 수), TPM(분당 최대 입력 토큰 수) 혹은 기타 오류"
 
-        link_types.append(link_type)
         llm_texts.append(llm_text)
 
         if stop == 1:
@@ -245,8 +329,7 @@ def llm_request_with_links(
             break
 
     # 4. 결과 반영
-    n = len(link_types)
-    filtered_df.loc[filtered_df.index[:n], "link_type"] = link_types
+    n = len(llm_texts)
     filtered_df.loc[filtered_df.index[:n], "llm_summary"] = llm_texts
 
     end = time.time()
@@ -263,31 +346,27 @@ def llm_request_with_links(
 # ===========================================
 def build_prompt(article, page_text):
     prompt = f"""
-        Output rules:
-        1. Do not use Markdown and the following characters: # * - _ `
-        2. Do not use bullet lists or any symbols at line starts.
-        3. Do not create titles, headings, or indentation.
-        4. Output only plain sentences and numbering.
-
-        Summary format rules:
-        1) (Short phrase summarizing the violation)
-        Explicit non-compliance examples and detailed explanation
+    Summary format rules:
+    1) (Short phrase summarizing the violation)
+    Related GDPR: Art. x, Art. x, ...
+    Full paragraph with related text: ...
+    Non-compliance explanation: (Briefly explain in one or two lines)
         
-        2) ...
+    2) ...
 
-        (Number the items according to the number of explicit non-compliance examples)
+    (Number the items according to the number of explicit non-compliance examples)
+    (Do not repeat the same paragraph. Combine all clauses related to that paragraph)
+    (Output the full paragraph in its entirety without using ellipses (...))
+    (Even if the clause is the same, distinguish and list them separately by number when they belong to different paragraphs)
 
-        Add this sentence at the end:
-        In summary, in an app, this may appear as '(representative violation type 1), (representative violation type 2)'.
+    Based on the PDF/HTML text below, summarize in explicit non-compliance examples related to GDPR Art. 5 (1) a), Art. 5 (1) c), Art. 6, Art. 6(1), Art. 13.
 
-        Based on the PDF/HTML text below, summarize in english only explicit non-compliance examples related to GDPR {article}.
-
-        ==== Text ====
-        {page_text}
+    ==== Text ====
+    {page_text}
 
     """
     
     MAX_CHARS = 17000
     safe_prompt = prompt[:MAX_CHARS]
 
-    return safe_prompt
+    return prompt
