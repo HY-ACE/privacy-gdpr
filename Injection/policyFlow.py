@@ -23,7 +23,6 @@ results = {
     "xml_intents": [],   # XML 기반 진입점
     "activities": [],    # Activity 관련
     "file_loads": [],    # HTML 로딩 코드
-    "build_config": [],  # 상수/경로 정의
     "gradle": [],        # gradle 처리
     "docs": []           # 문서 파일
 }
@@ -90,6 +89,23 @@ def walk_files():
             yield root, f
 
 
+def extract_snippet(content, keyword, context_lines=2):
+    """
+    keyword가 포함된 라인 기준으로 위아래 N줄 추출
+    """
+    lines = content.splitlines()
+
+    for i, line in enumerate(lines):
+        if keyword.lower() in line.lower():
+            start = max(0, i - context_lines)
+            end = min(len(lines), i + context_lines + 1)
+
+            snippet = "\n".join(lines[start:end])
+            return snippet.strip()
+
+    return ""
+
+
 # ==============================
 # 파일 읽기
 # ==============================
@@ -121,18 +137,30 @@ def scan_xml_intents():
         content = read_file(path)
         content_lower = content.lower()
 
+        matched_keywords = [k for k in KEYWORDS if k in content_lower]
+        if not matched_keywords:
+            continue
+
         found = False
+        reason = None
 
         # intent 기반 탐지
-        if "<intent" in content and "privacy" in content_lower:
+        if "<intent" in content_lower:
             found = True
+            reason = "Intent-filter related to privacy/legal"
 
         # menu 기반 탐지
-        if "<item" in content and any(k in content_lower for k in ["legal", "privacy"]):
+        if "<item" in content_lower:
             found = True
+            reason = "Menu item related to privacy/legal"
 
         if found:
-            results["xml_intents"].append(path)
+            for k in matched_keywords:  # 키워드별로 저장
+                results["xml_intents"].append({
+                    "path": path,
+                    "reason": f"{reason} (keyword: {k})",
+                    "snippet": extract_snippet(content, k)
+                })
 
 
 def scan_activities():
@@ -146,7 +174,11 @@ def scan_activities():
             content = read_file(path)
 
             if re.search(r'class\s+.*Privacy', content, re.IGNORECASE):
-                results["activities"].append(path)
+                results["activities"].append({
+                    "path": path,
+                    "reason": "Class name contains Privacy",
+                    "snippet": extract_snippet(content, "class")
+                })
 
 
 def scan_activity_navigation():
@@ -155,21 +187,45 @@ def scan_activity_navigation():
     (Intent 기반)
     """
     for root, f in walk_files():
-        if f.endswith((".java", ".kt")):
-            path = os.path.join(root, f)
-            content = read_file(path)
+        if not f.endswith((".java", ".kt")):
+            continue
 
-            if any(k in content.lower() for k in ["legal", "privacy"]):
-                results["activities"].append(path)
+        path = os.path.join(root, f)
+        content = read_file(path)
+        content_lower = content.lower()
 
-                # 연결된 Activity 이름 추출
-                activity_names = re.findall(
-                    r'new\s+Intent\s*\(.*?,\s*(\w+)\.class',
-                    content
-                )
+        # A Activity 코드에서 privacy 관련된 거 있는지 확인
+        if any(k in content_lower for k in ["legal", "privacy"]):
 
-                for name in activity_names:
-                    results["activities"].append(path)
+            # Intent로 이동하는 B Activity 추출
+            matches = re.findall(
+                r'new\s+Intent\s*\(.*?,\s*(\w+)\.class',
+                content
+            )
+
+            for target in matches:
+                # B Activity 파일 찾기
+                for root2, f2 in walk_files():
+                    if f2.endswith((".java", ".kt")) and target in f2:
+
+                        b_path = os.path.join(root2, f2)
+                        b_content = read_file(b_path)
+                        b_lower = b_content.lower()
+
+                        if any(k in b_lower for k in ["legal", "privacy"]):
+                            # A 경로 저장
+                            results["activities"].append({
+                                "path": path,  
+                                "reason": f"Navigated to privacy-related Activity ({b_path})",
+                                "snippet": "\t(Activity Navigation)"  # extract_snippet(b_content, "legal") or extract_snippet(b_content, "privacy")
+                            })
+
+                            # B 경로 저장
+                            results["activities"].append({
+                                "path": b_path,  
+                                "reason": f"Navigated from privacy-related Activity ({path})",
+                                "snippet": "\t(Activity Navigation)"  # extract_snippet(b_content, "legal") or extract_snippet(b_content, "privacy")
+                            })
 
 
 def scan_file_loading():
@@ -184,21 +240,11 @@ def scan_file_loading():
 
             if any(x in content for x in [".html", "openFile", "loadUrl"]):
                 if "privacy" in content.lower():
-                    results["file_loads"].append(path)
-
-
-def scan_build_config():
-    """
-    BuildConfig 또는 상수 정의 탐지
-    (경로, privacy 관련 상수)
-    """
-    for root, f in walk_files():
-        if f.endswith((".gradle", ".java", ".kt")):
-            path = os.path.join(root, f)
-            content = read_file(path)
-
-            if "DOCS_DIR" in content or "PRIVACY" in content:
-                results["build_config"].append(path)
+                    results["file_loads"].append({
+                        "path": path,
+                        "reason": "HTML loading with privacy keyword",
+                        "snippet": extract_snippet(content, "privacy")
+                    })
 
 
 def scan_gradle():
@@ -211,7 +257,13 @@ def scan_gradle():
             content = read_file(path)
 
             if "markdown" in content.lower() or "html" in content.lower():
-                results["gradle"].append(path)
+                keyword = "markdown" if "markdown" in content.lower() else "html"
+
+                results["gradle"].append({
+                    "path": path,
+                    "reason": f"{keyword} usage in gradle",
+                    "snippet": extract_snippet(content, keyword)
+                })
 
 
 def scan_docs():
@@ -222,7 +274,11 @@ def scan_docs():
     for root, f in walk_files():
         if f.lower().endswith((".md", ".html", ".txt")):
             if "privacy" in f.lower():
-                results["docs"].append(os.path.join(root, f))
+                results["docs"].append({
+                    "path": os.path.join(root, f),
+                    "reason": "privacy keyword in filename",
+                    "snippet": "\t(File Name Matching)"
+                })
 
 
 def scan_layout_strings():
@@ -236,55 +292,79 @@ def scan_layout_strings():
             content = read_file(path)
 
             if "@string" in content:
-                if any(k in content.lower() for k in KEYWORDS):
-                    results["docs"].append(path)
+                for k in KEYWORDS:
+                    if k in content.lower():
+                        results["docs"].append({
+                            "path": path,
+                            "reason": f"XML string with keyword '{k}'",
+                            "snippet": extract_snippet(content, k)
+                        })
 
 
 def scan_string_references():
     """
     layout → strings.xml 참조 추적
     """
-    string_names = set()
+    # layout → string 매핑 저장
+    layout_to_strings = {}
+    layout_contents = {}
 
-    # layout에서 string 이름 추출
     for root, f in walk_files():
         if f.endswith(".xml"):
+
             path = os.path.join(root, f)
             content = read_file(path)
 
-            if "legal" in content.lower():
-                string_names.update(re.findall(r'@string/(\w+)', content))
+            # @string/xxx 추출
+            strings = re.findall(r'@string/(\w+)', content)
 
-    # strings.xml에서 실제 정의 찾기
+            if strings:
+                layout_to_strings[path] = set(strings)
+                layout_contents[path] = content
+
+    # strings.xml 분석
     for root, f in walk_files():
         if f == "strings.xml":
-            path = os.path.join(root, f)
-            content = read_file(path)
 
-            for name in string_names:
-                if f'name="{name}"' in content:
-                    results["docs"].append(path)
+            string_xml_path = os.path.join(root, f)
+            content = read_file(string_xml_path)
 
+            for layout_path, string_names in layout_to_strings.items():
 
-def scan_layout_connections():
-    """
-    Java/Kotlin → layout XML 연결 추적
-    """
-    layout_names = []
+                for name in string_names:
+                    #print("[string_name]: ", name)
 
-    for root, f in walk_files():
-        if f.endswith((".java", ".kt")):
-            path = os.path.join(root, f)
-            content = read_file(path)
+                    # string 정의 찾기
+                    match = re.search(
+                        rf'<string[^>]*name="{name}"[^>]*>(.*?)</string>',
+                        content,
+                        re.DOTALL
+                    )
+                    #print("[match]", match)
 
-            if "legal" in content.lower():
-                layout_names += re.findall(r'R\.layout\.(\w+)', content)
+                    if not match:
+                        continue
 
-    for root, f in walk_files():
-        if f.endswith(".xml"):
-            for name in layout_names:
-                if name in f:
-                    results["docs"].append(os.path.join(root, f))
+                    block = match.group(0)
+                    block_lower = block.lower()
+
+                    # 키워드 검사
+                    for k in KEYWORDS:
+                        if k in block_lower:
+
+                            # strings.xml 기준 결과
+                            results["docs"].append({
+                                "path": string_xml_path,  # layout 기준 저장
+                                "reason": f"String '{name}' containing '{k}'",
+                                "snippet": extract_snippet(block, k)
+                            })
+
+                            # layout 기준 결과 
+                            results["docs"].append({
+                                "path": layout_path,
+                                "reason": f"Layout uses @string '{name}' which contains keyword '{k}'",
+                                "snippet": extract_snippet(layout_contents[layout_path], name)
+                            })
 
 
 # ==============================
@@ -303,7 +383,6 @@ def is_html_based():
 scan_xml_intents()
 scan_activities()
 scan_file_loading()
-scan_build_config()
 scan_gradle()
 scan_docs()
 
@@ -314,28 +393,38 @@ else:
     scan_activity_navigation()
     scan_layout_strings()
     scan_string_references()
-    scan_layout_connections()
 
 
 # ==============================
 # 결과 출력
 # ==============================
 
-'''
 print(f"\n=== Privacy Policy 탐지 결과 ({PROJECT_ROOT}) ===\n")
 
-for key, value in results.items():
-    print(f"\n[{key}]")
-    for v in value:
-        print(" -", v)
-'''
+seen = set()
+unique_results = []
 
-print("\n=== 중복 제거 결과 ===\n")
+for key in results:
+    for item in results[key]:
+        identifier = (item["path"], item["reason"])
 
-all_values = set()
+        if identifier not in seen:
+            seen.add(identifier)
+            unique_results.append(item)
 
-for value in results.values():
-    all_values.update(value)
+for item in unique_results:
+    print(f" - {item['path']}")
+    print(f"   → reason: {item['reason']}")
+    print("   → snippet: ")
+    print(item['snippet'])
+    print("\n")
 
-for v in sorted(all_values):
-    print(" -", v)
+print("\n=== Path 기준 중복 제거 결과 ===\n")
+
+unique_paths = set()
+
+for item in unique_results:
+    unique_paths.add(item["path"])
+
+for path in sorted(unique_paths):
+    print(" -", path)
