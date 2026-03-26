@@ -375,8 +375,10 @@ def scan_string_references():
 
 def scan_kotlin_variable_keywords():
     """
-    Kotlin 파일에서 val/var 변수 선언 내부 문자열 값에
-    KEYWORDS가 포함된 경우, 해당 변수 선언 위치를 snippet으로 저장
+    Kotlin 파일에서 아래를 탐지 
+    1) val/var 문자열
+    2) 함수 파라미터 문자열
+    3) 식별자 기반 
     """
     for root, f in walk_files():
         if f.endswith(".kt"):
@@ -385,19 +387,53 @@ def scan_kotlin_variable_keywords():
 
             # 정규식: val/var 변수 선언 중 문자열 할당
             # 예: val pp = "Privacy Policy 내용"
-            pattern = r'\b(val|var)\s+(\w+)\s*=\s*["\'](.*?)["\']'
+            pattern_1 = r'\b(val|var)\s+(\w+)\s*=\s*["\'](.*?)["\']'
+            matches_1 = re.findall(pattern_1, content, re.DOTALL | re.IGNORECASE)
 
-            matches = re.findall(pattern, content, re.DOTALL | re.IGNORECASE)
-
-            for var_type, var_name, var_value in matches:
+            for var_type, var_name, var_value in matches_1:
                 # 변수 값에 키워드 포함 여부 확인
                 for k in KEYWORDS:
                     if k.lower() in var_value.lower():
-                        results["docs"].append({
+                        results["activities"].append({
                             "path": path,
                             "reason": f"{var_type} '{var_name}' contains keyword '{k}'",
                             "snippet": extract_snippet(content, var_name)
                         })
+            
+            # 함수 파라미터 문자열
+            # 예: title = "Privacy Policy"
+            pattern_2 = r'(\w+)\s*=\s*["\'](.*?)["\']'
+            matches_2 = re.findall(pattern_2, content, re.DOTALL | re.IGNORECASE)
+
+            for param_name, param_value in matches_2:
+                matched_keywords = [k for k in KEYWORDS if k.lower() in param_value.lower()]
+
+                if not matched_keywords:
+                    continue
+
+                results["activities"].append({
+                    "path": path,
+                    "reason": f"Parameter '{param_name}' contains keywords {matched_keywords}",
+                    "snippet": extract_snippet(content, param_value)
+                })
+
+            # 식별자
+            # 예: SettingAction.PrivacyPolicyClick
+            pattern_3 = r'\b\w*(?:' + '|'.join(KEYWORDS) + r')\w*\b'
+            matches_3 = re.findall(pattern_3, content, re.IGNORECASE)
+
+            
+            for match in matches_3:
+                matched_keywords = [k for k in KEYWORDS if k.lower() in match.lower()]
+
+                if not matched_keywords:
+                    continue
+
+                results["activities"].append({
+                    "path": path,
+                    "reason": f"Identifier '{match}' contains keywords {matched_keywords}",
+                    "snippet": extract_snippet(content, match)
+                })               
 
 
 # ==============================
@@ -413,11 +449,13 @@ def is_html_based():
 # 실행
 # ==============================
 
+# 자바
 scan_xml_intents()
 scan_activities()
 scan_file_loading()
 scan_gradle()
 scan_docs()
+# 코틀린
 scan_kotlin_variable_keywords()
 
 # HTML 기반이면 fallback 스캔 생략
@@ -448,6 +486,7 @@ for key in results:
 
 for item in unique_results:
     print(f" - {item['path']}")
+    print(f"   → type:{key}")
     print(f"   → reason: {item['reason']}")
     print("   → snippet: ")
     print(item['snippet'])
