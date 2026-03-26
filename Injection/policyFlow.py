@@ -28,7 +28,7 @@ results = {
 }
 
 # 탐지 키워드
-KEYWORDS = ["privacy", "policy", "legal", "terms", "gdpr"]
+KEYWORDS = ["privacy", "policy", "legal", "gdpr"]
 
 # 스캔 제외 디렉토리
 SKIP_DIRS = ["build", ".git", ".gradle", ".idea"]
