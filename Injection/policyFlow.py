@@ -173,11 +173,17 @@ def scan_activities():
             path = os.path.join(root, f)
             content = read_file(path)
 
-            if re.search(r'class\s+.*Privacy', content, re.IGNORECASE):
+            pattern = r'(class|object|data\s+class)\s+(\w*(?:' + '|'.join(KEYWORDS) + ')\w*)'
+
+            matches = re.findall(pattern, content, re.IGNORECASE)
+
+            for match in matches:
+                class_name = match[1]  # 실제 클래스 이름
+
                 results["activities"].append({
                     "path": path,
-                    "reason": "Class name contains Privacy",
-                    "snippet": extract_snippet(content, "class")
+                    "reason": f"Class/Object '{class_name}' contains privacy-related keyword",
+                    "snippet": extract_snippet(content, class_name)
                 })
 
 
@@ -367,6 +373,33 @@ def scan_string_references():
                             })
 
 
+def scan_kotlin_variable_keywords():
+    """
+    Kotlin 파일에서 val/var 변수 선언 내부 문자열 값에
+    KEYWORDS가 포함된 경우, 해당 변수 선언 위치를 snippet으로 저장
+    """
+    for root, f in walk_files():
+        if f.endswith(".kt"):
+            path = os.path.join(root, f)
+            content = read_file(path)
+
+            # 정규식: val/var 변수 선언 중 문자열 할당
+            # 예: val pp = "Privacy Policy 내용"
+            pattern = r'\b(val|var)\s+(\w+)\s*=\s*["\'](.*?)["\']'
+
+            matches = re.findall(pattern, content, re.DOTALL | re.IGNORECASE)
+
+            for var_type, var_name, var_value in matches:
+                # 변수 값에 키워드 포함 여부 확인
+                for k in KEYWORDS:
+                    if k.lower() in var_value.lower():
+                        results["docs"].append({
+                            "path": path,
+                            "reason": f"{var_type} '{var_name}' contains keyword '{k}'",
+                            "snippet": extract_snippet(content, var_name)
+                        })
+
+
 # ==============================
 # 판단 로직
 # ==============================
@@ -385,6 +418,7 @@ scan_activities()
 scan_file_loading()
 scan_gradle()
 scan_docs()
+scan_kotlin_variable_keywords()
 
 # HTML 기반이면 fallback 스캔 생략
 if is_html_based():
