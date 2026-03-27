@@ -380,6 +380,9 @@ def scan_kotlin_variable_keywords():
     2) 함수 파라미터 문자열
     3) 식별자 기반 
     """
+
+    seen = set()  # 중복 제거
+
     for root, f in walk_files():
         if f.endswith(".kt"):
             path = os.path.join(root, f)
@@ -387,18 +390,31 @@ def scan_kotlin_variable_keywords():
 
             # 정규식: val/var 변수 선언 중 문자열 할당
             # 예: val pp = "Privacy Policy 내용"
-            pattern_1 = r'\b(val|var)\s+(\w+)\s*=\s*["\'](.*?)["\']'
+            # 정규식을 통해 4가지 경우를 동시에 처리(""" """, ''' ''', " ", ' ')
+            pattern_1 = r'\b(val|var)\s+(\w+)\s*=\s*(?:"""(.*?)"""|\'\'\'(.*?)\'\'\'|"(.*?)"|\'(.*?)\')'    
             matches_1 = re.findall(pattern_1, content, re.DOTALL | re.IGNORECASE)
 
-            for var_type, var_name, var_value in matches_1:
+            for match in matches_1:
+                var_type = match[0]
+                var_name = match[1]
+
+                var_value = next((g for g in match[2:] if g), "")
+
                 # 변수 값에 키워드 포함 여부 확인
-                for k in KEYWORDS:
-                    if k.lower() in var_value.lower():
-                        results["activities"].append({
-                            "path": path,
-                            "reason": f"{var_type} '{var_name}' contains keyword '{k}'",
-                            "snippet": extract_snippet(content, var_name)
-                        })
+                matched_keywords = [k for k in KEYWORDS if k.lower() in var_value.lower()]
+                if not matched_keywords:
+                    continue
+
+                key = (path, var_name, tuple(matched_keywords))
+                if key in seen:
+                    continue
+                seen.add(key)
+
+                results["activities"].append({
+                    "path": path,
+                    "reason": f"{var_type} '{var_name}' contains keywords {matched_keywords}",
+                    "snippet": extract_snippet(content, var_name)
+                })
             
             # 함수 파라미터 문자열
             # 예: title = "Privacy Policy"
@@ -411,6 +427,11 @@ def scan_kotlin_variable_keywords():
                 if not matched_keywords:
                     continue
 
+                key = (path, param_name, tuple(matched_keywords))
+                if key in seen:
+                    continue
+                seen.add(key)
+
                 results["activities"].append({
                     "path": path,
                     "reason": f"Parameter '{param_name}' contains keywords {matched_keywords}",
@@ -419,8 +440,14 @@ def scan_kotlin_variable_keywords():
 
             # 식별자
             # 예: SettingAction.PrivacyPolicyClick
-            pattern_3 = r'\b\w*(?:' + '|'.join(KEYWORDS) + r')\w*\b'
-            matches_3 = re.findall(pattern_3, content, re.IGNORECASE)
+            content_no_strings = re.sub(
+                r'(""".*?"""|\'\'\'.*?\'\'\'|".*?"|\'.*?\')',
+                '',
+                content,
+                flags=re.DOTALL
+            )
+            pattern_3 = r'\b[A-Za-z_]\w*\b'
+            matches_3 = re.findall(pattern_3, content_no_strings, re.IGNORECASE)
 
             
             for match in matches_3:
@@ -428,6 +455,11 @@ def scan_kotlin_variable_keywords():
 
                 if not matched_keywords:
                     continue
+
+                key = (path, match, tuple(matched_keywords))
+                if key in seen:
+                    continue
+                seen.add(key)
 
                 results["activities"].append({
                     "path": path,
@@ -478,13 +510,13 @@ unique_results = []
 
 for key in results:
     for item in results[key]:
-        identifier = (item["path"], item["reason"])
+        identifier = (item["path"], item["reason"], item["snippet"])
 
         if identifier not in seen:
             seen.add(identifier)
-            unique_results.append(item)
+            unique_results.append((key, item))
 
-for item in unique_results:
+for key, item in unique_results:
     print(f" - {item['path']}")
     print(f"   → type:{key}")
     print(f"   → reason: {item['reason']}")
@@ -496,7 +528,7 @@ print("\n=== Path 기준 중복 제거 결과 ===\n")
 
 unique_paths = set()
 
-for item in unique_results:
+for key, item in unique_results:
     unique_paths.add(item["path"])
 
 for path in sorted(unique_paths):
