@@ -130,7 +130,7 @@ def scan_xml_intents():
     """
     XML에서 privacy 관련 진입점 탐지
     - intent 기반 Activity 연결
-    - menu item 기반 UI 진입
+    - menu/preference item 기반 UI 진입
     """
     for root, f in walk_files():
         if not f.endswith(".xml"):
@@ -149,26 +149,56 @@ def scan_xml_intents():
             for m in re.finditer(re.escape(k), content, re.IGNORECASE):
                 matched_keywords.append((k, m.start()))
 
+        # 결과 저장용 (중복 제거 + keyword 통합)
+        intent_map = {}
+        item_map = {}
+
+        DIST = 200
+
         # proximity 기반 매칭
         for k, k_index in matched_keywords:
 
             # intent 근처인지 확인
             for im in intent_matches:
-                if abs(im.start() - k_index) < 200:  # 거리 기준 (조절 가능)
-                    results["xml_intents"].append({
-                        "path": path,
-                        "reason": f"Intent-filter near keyword '{k}'",
-                        "snippet": extract_snippet_index(content, k_index)
-                    })
+                if abs(im.start() - k_index) < DIST:  # 거리 기준 (조절 가능)
 
+                    key = (path, im.start())
+
+                    if key not in intent_map:
+                        intent_map[key] = {
+                            "keywords": set(),
+                            "index": k_index
+                        }
+
+                    intent_map[key]["keywords"].add(k)
             # item 근처인지 확인
             for im in item_matches:
-                if abs(im.start() - k_index) < 200:
-                    results["xml_intents"].append({
-                        "path": path,
-                        "reason": f"Menu item near keyword '{k}'",
-                        "snippet": extract_snippet_index(content, k_index)
-                    })
+                if abs(im.start() - k_index) < DIST:
+                    key = (path, im.start())
+
+                    if key not in item_map:
+                        item_map[key] = {
+                            "keywords": set(),
+                            "index": k_index
+                        }
+
+                    item_map[key]["keywords"].add(k)
+
+        # ===== 결과 저장 =====
+        # intent 결과
+        for (path_key, pos), data in intent_map.items():
+            results["xml_intents"].append({
+                "path": path_key,
+                "reason": f"Intent near keywords {list(data['keywords'])}",
+                "snippet": extract_snippet_index(content, data["index"])
+            })
+        # item 결과
+        for (path_key, pos), data in item_map.items():
+            results["xml_intents"].append({
+                "path": path_key,
+                "reason": f"Menu/Preference near keywords {list(data['keywords'])}",
+                "snippet": extract_snippet_index(content, data["index"])
+            })
 
 
 def scan_activities():
