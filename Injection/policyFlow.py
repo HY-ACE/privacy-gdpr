@@ -1,22 +1,11 @@
 import os
 import re
-import sys
 
 # ==============================
-# 초기 설정 및 입력 처리
+# 초기 설정 및 상수 
 # ==============================
 
-# CLI 인자에서 프로젝트 경로 받기
-if len(sys.argv) < 2:
-    print("사용법: python scan_privacy.py <프로젝트_경로>")
-    sys.exit(1)
-
-PROJECT_ROOT = sys.argv[1]
-
-# 경로 존재 여부 확인
-if not os.path.exists(PROJECT_ROOT):
-    print(f"경로가 존재하지 않습니다: {PROJECT_ROOT}")
-    sys.exit(1)
+PROJECT_ROOT = ""  # 스캔할 프로젝트 경로 (run_scan에서 설정)
 
 # 결과 저장 구조
 results = {
@@ -27,11 +16,8 @@ results = {
     "docs": []           # 문서 파일
 }
 
-# 탐지 키워드
-KEYWORDS = ["privacy", "policy", "gdpr"]
-
-# 스캔 제외 디렉토리
-SKIP_DIRS = ["build", ".git", ".gradle", ".idea"]
+KEYWORDS = ["privacy", "policy", "gdpr"]            # 탐지 키워드
+SKIP_DIRS = ["build", ".git", ".gradle", ".idea"]   # 스캔 제외 디렉토리
 
 
 # ==============================
@@ -69,7 +55,6 @@ def walk_files():
     - allowed path 필터 적용
     """
     for root, dirs, files in os.walk(PROJECT_ROOT):
-
         root_norm = root.replace("\\", "/")
 
         # values-* 폴더 제외 -> values/ 한 버전만 검사 
@@ -87,6 +72,19 @@ def walk_files():
                 continue
 
             yield root, f
+
+
+# ==============================
+# 유틸 함수 (파일 종류 무관)
+# ==============================
+
+def read_file(path):
+    """파일 안전하게 읽기"""
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as f:
+            return f.read()
+    except:
+        return ""
 
 
 def extract_snippet_index(content, index, context_lines=2):
@@ -109,23 +107,177 @@ def extract_snippet_index(content, index, context_lines=2):
     return ""
 
 
+def is_excluded_line(content, index):
+    """import / package 라인 제외"""
+    line_start = content.rfind("\n", 0, index) + 1
+    line_end = content.find("\n", index)
+
+    if line_end == -1:
+        line_end = len(content)
+
+    line = content[line_start:line_end].strip()
+
+    return (
+        line.startswith("import ") or
+        line.startswith("package ")
+    )
+
+
 # ==============================
-# 파일 읽기
+# 코드 / 문자열 파싱 유틸
 # ==============================
 
-def read_file(path):
-    """파일 안전하게 읽기"""
-    try:
-        with open(path, encoding="utf-8", errors="ignore") as f:
-            return f.read()
-    except:
-        return ""
+def build_global_var_map():
+    """
+    전역 변수 수집 (모든 파일)
+    """
+    var_map = {}
+
+    for root, f in walk_files():
+        if not f.endswith((".java", ".kt")):
+            continue
+
+        path = os.path.join(root, f)
+        content = read_file(path)
+
+        for m in re.finditer(
+            r'(?:public\s+static\s+final\s+)?String\s+(\w+)\s*=\s*["\'](.*?)["\']',
+            content
+        ):
+            var_map[m.group(1)] = m.group(2)
+
+    return var_map
+
+
+def extract_blocks(content):
+    blocks = []
+    pattern = re.finditer(r'(tasks\.register\s*\(|task\s+\w+\s*\{)', content)
+
+    for m in pattern:
+        start = m.start()
+        brace_count = 0
+        i = content.find('{', start)
+
+        if i == -1:
+            continue
+
+        for j in range(i, len(content)):
+            if content[j] == '{':
+                brace_count += 1
+            elif content[j] == '}':
+                brace_count -= 1
+                if brace_count == 0:
+                    blocks.append(content[start:j+1])
+                    break
+
+    return blocks
+
+
+def extract_args(content, start_idx):
+    """
+    '(' 위치부터 시작해서 대응되는 ')'까지 정확히 추출
+    (중첩 괄호, 문자열 리터럴 대응)
+    """
+    stack = 0
+    i = start_idx
+    length = len(content)
+
+    args = []
+    in_string = False
+    string_char = None
+    escape = False
+
+    while i < length:
+        c = content[i]
+
+        # 문자열 처리
+        if in_string:
+            args.append(c)
+            if escape:
+                escape = False
+            elif c == '\\':
+                escape = True
+            elif c == string_char:
+                in_string = False
+            i += 1
+            continue
+
+        # 문자열 시작
+        if c in ('"', "'"):
+            in_string = True
+            string_char = c
+            args.append(c)
+            i += 1
+            continue
+
+        # 괄호 처리
+        if c == '(':
+            stack += 1
+            if stack > 1:
+                args.append(c)
+
+        elif c == ')':
+            stack -= 1
+            if stack == 0:
+                break
+            args.append(c)
+
+        else:
+            if stack >= 1:
+                args.append(c)
+
+        i += 1
+
+    return ''.join(args)
+
+
+def split_args(arg_str):
+    args = []
+    current = []
+    stack = 0
+    in_string = False
+    string_char = None
+    escape = False
+
+    for c in arg_str:
+        if in_string:
+            current.append(c)
+            if escape:
+                escape = False
+            elif c == '\\':
+                escape = True
+            elif c == string_char:
+                in_string = False
+            continue
+
+        if c in ('"', "'"):
+            in_string = True
+            string_char = c
+            current.append(c)
+            continue
+
+        if c == '(':
+            stack += 1
+        elif c == ')':
+            stack -= 1
+
+        if c == ',' and stack == 0:
+            args.append(''.join(current).strip())
+            current = []
+        else:
+            current.append(c)
+
+    if current:
+        args.append(''.join(current).strip())
+
+    return args
 
 
 # ==============================
 # 탐지 로직
 # ==============================
 
+# 1) XML 관련
 def scan_xml_intents():
     """
     XML에서 privacy 관련 진입점 탐지
@@ -200,385 +352,6 @@ def scan_xml_intents():
                 "snippet": extract_snippet_index(content, data["index"])
             })
 
-
-def scan_activities():
-    """
-    Privacy 관련 Activity 클래스 탐지
-    (클래스 이름 기준)
-    """
-    for root, f in walk_files():
-        if f.endswith((".java", ".kt")):
-            path = os.path.join(root, f)
-            content = read_file(path)
-
-            pattern = r'(class|object|data\s+class)\s+(\w*(?:' + '|'.join(KEYWORDS) + ')\w*)'
-
-            matches = re.finditer(pattern, content, re.IGNORECASE)
-
-            for m in matches:
-                class_name = m.group(2)     # 실제 클래스 이름
-                index = m.start(2)          # 클래스 이름 위치
-
-                results["activities"].append({
-                    "path": path,
-                    "reason": f"Class/Object '{class_name}' contains privacy-related keyword",
-                    "snippet": extract_snippet_index(content, index)
-                })
-
-
-def scan_activity_navigation():
-    """
-    Privacy 관련 화면 이동 코드 탐지
-    (Intent 기반)
-    """
-    for root, f in walk_files():
-        if not f.endswith((".java", ".kt")):
-            continue
-
-        path = os.path.join(root, f)
-        content = read_file(path)
-        content_lower = content.lower()
-
-        # A Activity 코드에서 privacy 관련된 거 있는지 확인
-        if any(k in content_lower for k in ["legal", "privacy"]):
-
-            # Intent로 이동하는 B Activity 추출
-            matches = re.finditer(
-                r'new\s+Intent\s*\(.*?,\s*(\w+)\.class',
-                content
-            )
-
-            for m in matches:
-                target = m.group(1)
-                index = m.start()
-
-                # B Activity 파일 찾기
-                for root2, f2 in walk_files():
-                    if f2.endswith((".java", ".kt")) and target in f2:
-
-                        b_path = os.path.join(root2, f2)
-                        b_content = read_file(b_path)
-                        b_lower = b_content.lower()
-
-                        if any(k in b_lower for k in ["legal", "privacy"]):
-                            # A 경로 저장
-                            results["activities"].append({
-                                "path": path,  
-                                "reason": f"Navigated to privacy-related Activity ({b_path})",
-                                "snippet": "\t(Activity Navigation)"  # extract_snippet_index(content, index)
-                            })
-
-                            # B 경로 저장
-                            results["activities"].append({
-                                "path": b_path,  
-                                "reason": f"Navigated from privacy-related Activity ({path})",
-                                "snippet": "\t(Activity Navigation)"  
-                            })
-
-
-def build_global_var_map():
-    """
-    전역 변수 수집 (모든 파일)
-    """
-    var_map = {}
-
-    for root, f in walk_files():
-        if not f.endswith((".java", ".kt")):
-            continue
-
-        path = os.path.join(root, f)
-        content = read_file(path)
-
-        for m in re.finditer(
-            r'(?:public\s+static\s+final\s+)?String\s+(\w+)\s*=\s*["\'](.*?)["\']',
-            content
-        ):
-            var_map[m.group(1)] = m.group(2)
-
-    return var_map
-
-def extract_args(content, start_idx):
-    """
-    '(' 위치부터 시작해서 대응되는 ')'까지 정확히 추출
-    (중첩 괄호, 문자열 리터럴 대응)
-    """
-    stack = 0
-    i = start_idx
-    length = len(content)
-
-    args = []
-    in_string = False
-    string_char = None
-    escape = False
-
-    while i < length:
-        c = content[i]
-
-        # 문자열 처리
-        if in_string:
-            args.append(c)
-            if escape:
-                escape = False
-            elif c == '\\':
-                escape = True
-            elif c == string_char:
-                in_string = False
-            i += 1
-            continue
-
-        # 문자열 시작
-        if c in ('"', "'"):
-            in_string = True
-            string_char = c
-            args.append(c)
-            i += 1
-            continue
-
-        # 괄호 처리
-        if c == '(':
-            stack += 1
-            if stack > 1:
-                args.append(c)
-
-        elif c == ')':
-            stack -= 1
-            if stack == 0:
-                break
-            args.append(c)
-
-        else:
-            if stack >= 1:
-                args.append(c)
-
-        i += 1
-
-    return ''.join(args)
-
-def split_args(arg_str):
-    args = []
-    current = []
-    stack = 0
-    in_string = False
-    string_char = None
-    escape = False
-
-    for c in arg_str:
-        if in_string:
-            current.append(c)
-            if escape:
-                escape = False
-            elif c == '\\':
-                escape = True
-            elif c == string_char:
-                in_string = False
-            continue
-
-        if c in ('"', "'"):
-            in_string = True
-            string_char = c
-            current.append(c)
-            continue
-
-        if c == '(':
-            stack += 1
-        elif c == ')':
-            stack -= 1
-
-        if c == ',' and stack == 0:
-            args.append(''.join(current).strip())
-            current = []
-        else:
-            current.append(c)
-
-    if current:
-        args.append(''.join(current).strip())
-
-    return args
-
-def scan_file_loading():
-    """
-    HTML 파일 로딩 코드 탐지
-    (WebView, openFile, loadUrl 등)
-    """
-    var_map = build_global_var_map()
-
-    pattern = re.compile(
-        r'\b(\w+)\.(loadUrl|openFile|view)\s*\(',
-        re.IGNORECASE
-    )
-
-    for root, f in walk_files():
-        if not f.endswith((".java", ".kt")):
-            continue
-
-        path = os.path.join(root, f)
-        content = read_file(path)
-
-        for m in pattern.finditer(content):
-            obj = m.group(1)
-            func = m.group(2)
-
-            # 괄호 기반 arg 추출
-            start = m.end() - 1
-            arg = extract_args(content, start)
-
-            args_list = split_args(arg)
-
-            values_to_check = []
-
-            for a in args_list:
-                value_to_check = None
-
-                # 1. 문자열 직접 전달
-                # ex) loadUrl("privacy.html")
-                str_match = re.match(r'["\'](.*?)["\']', a)
-                if str_match:
-                    value_to_check = str_match.group(1)
-
-                # 2. 단순 변수
-                # ex) String PRIVACY_URI = "privacy.html";
-                #     loadUrl(PRIVACY_URI);
-                elif a in var_map:
-                    value_to_check = var_map[a]
-
-                # 3. 클래스 변수
-                # ex) public static final String PRIVACY_URI = "privacy.html";
-                #     loadUrl(Const.PRIVACY_URI);
-                else:
-                    member_match = re.match(r'(\w+)\.(\w+)', a)
-                    if member_match:
-                        var_name = member_match.group(2)
-                        if var_name in var_map:
-                            value_to_check = var_map[var_name]
-
-                # 4. Uri.parse(...)
-                # ex) Helper.view(ctx, Uri.parse(Const.PRIVACY_URI), false)
-                uri_match = re.search(r'Uri\.parse\(\s*([^)]+)\s*\)', a)
-
-                if uri_match:
-                    inner = uri_match.group(1).strip()
-
-                    # ex) Uri.parse("privacy.html")
-                    str_match = re.match(r'["\'](.*?)["\']', inner)
-                    if str_match:
-                        value_to_check = str_match.group(1)
-
-                    # ex) Uri.parse(PRIVACY_URI)
-                    elif inner in var_map:
-                        value_to_check = var_map[inner]
-
-                    # ex) Uri.parse(Const.PRIVACY_URI)
-                    else:
-                        member_match = re.match(r'(\w+)\.(\w+)', inner)
-                        if member_match:
-                            var_name = member_match.group(2)
-                            if var_name in var_map:
-                                value_to_check = var_map[var_name]
-
-                if value_to_check:
-                    values_to_check.append(value_to_check)
-
-            # 최종 필터
-            for v in values_to_check:
-                v_lower = v.lower()
-
-                if "privacy" in v_lower and (
-                    v_lower.startswith("http") or ".html" in v_lower or "/" in v_lower
-                ):
-                    results["file_loads"].append({
-                        "path": path,
-                        "reason": f"{func} -> {v}",
-                        "snippet": extract_snippet_index(content, m.start())
-                    })
-
-
-def extract_blocks(content):
-    blocks = []
-    pattern = re.finditer(r'(tasks\.register\s*\(|task\s+\w+\s*\{)', content)
-
-    for m in pattern:
-        start = m.start()
-        brace_count = 0
-        i = content.find('{', start)
-
-        if i == -1:
-            continue
-
-        for j in range(i, len(content)):
-            if content[j] == '{':
-                brace_count += 1
-            elif content[j] == '}':
-                brace_count -= 1
-                if brace_count == 0:
-                    blocks.append(content[start:j+1])
-                    break
-
-    return blocks
-
-def scan_gradle():
-    """
-    Gradle에서 markdown → html 변환 로직 탐지
-    """
-    for root, f in walk_files():
-        if not f.endswith(".gradle"):
-            continue
-
-        path = os.path.join(root, f)
-        content = read_file(path)
-
-        content_clean = re.sub(
-            r'(//.*?$|/\*.*?\*/)',
-            lambda m: ' ' * len(m.group()),
-            content,
-            flags=re.MULTILINE | re.DOTALL
-        )   # 주석 제거
-
-        seen = set()
-
-        blocks = extract_blocks(content_clean)
-
-        for block in blocks:
-            block_lower = block.lower()
-
-            # dependency 제거
-            if re.search(r'\b(implementation|api|compile|classpath)\b', block_lower):
-                continue
-
-            # 핵심 조건
-            if (
-                ("markdown" in block_lower or re.search(r'\.md\b', block_lower))
-                and
-                ("html" in block_lower or re.search(r'\.html\b', block_lower))
-            ):
-                snippet = block
-
-                if snippet in seen:
-                    continue
-
-                seen.add(snippet)
-
-                results["gradle"].append({
-                    "path": path,
-                    "reason": "markdown → html transformation",
-                    "snippet": snippet
-                })
-
-
-def scan_docs():
-    """
-    실제 privacy 문서 파일 탐지
-    (.md, .html, .txt)
-    """
-    for root, f in walk_files():
-        if f.lower().endswith((".md", ".html", ".txt")):
-            if "privacy" in f.lower():
-                results["docs"].append({
-                    "path": os.path.join(root, f),
-                    "reason": "privacy keyword in filename",
-                    "snippet": "\t(File Name Matching)"
-                })
-
-
 def scan_layout_strings():
     """
     XML에서 string 기반 privacy 표현 탐지
@@ -610,7 +383,6 @@ def scan_layout_strings():
                     "reason": f"XML string reference '{match_str}' contains keyword",
                     "snippet": extract_snippet_index(content, index)
                 })
-
 
 def scan_string_references():
     """
@@ -685,19 +457,83 @@ def scan_string_references():
                                 "snippet": extract_snippet_index(layout_content, layout_index)
                             })
 
-def is_excluded_line(content, index):
-    """import / package 라인 제외"""
-    line_start = content.rfind("\n", 0, index) + 1
-    line_end = content.find("\n", index)
-    if line_end == -1:
-        line_end = len(content)
+# 2) Activity 관련
+def scan_activities():
+    """
+    Privacy 관련 Activity 클래스 탐지
+    (클래스 이름 기준)
+    """
+    for root, f in walk_files():
+        if f.endswith((".java", ".kt")):
+            path = os.path.join(root, f)
+            content = read_file(path)
 
-    line = content[line_start:line_end].strip()
+            pattern = (
+                r'(class|object|data\s+class)\s+(\w*(?:'
+                + '|'.join(KEYWORDS) +
+                r')\w*)'
+            )
 
-    return (
-        line.startswith("import ") or
-        line.startswith("package ")
-    )
+            matches = re.finditer(pattern, content, re.IGNORECASE)
+
+            for m in matches:
+                class_name = m.group(2)     # 실제 클래스 이름
+                index = m.start(2)          # 클래스 이름 위치
+
+                results["activities"].append({
+                    "path": path,
+                    "reason": f"Class/Object '{class_name}' contains privacy-related keyword",
+                    "snippet": extract_snippet_index(content, index)
+                })
+
+def scan_activity_navigation():
+    """
+    Privacy 관련 화면 이동 코드 탐지
+    (Intent 기반)
+    """
+    for root, f in walk_files():
+        if not f.endswith((".java", ".kt")):
+            continue
+
+        path = os.path.join(root, f)
+        content = read_file(path)
+        content_lower = content.lower()
+
+        # A Activity 코드에서 privacy 관련된 거 있는지 확인
+        if any(k in content_lower for k in ["legal", "privacy"]):
+
+            # Intent로 이동하는 B Activity 추출
+            matches = re.finditer(
+                r'new\s+Intent\s*\(.*?,\s*(\w+)\.class',
+                content
+            )
+
+            for m in matches:
+                target = m.group(1)
+                index = m.start()
+
+                # B Activity 파일 찾기
+                for root2, f2 in walk_files():
+                    if f2.endswith((".java", ".kt")) and target in f2:
+
+                        b_path = os.path.join(root2, f2)
+                        b_content = read_file(b_path)
+                        b_lower = b_content.lower()
+
+                        if any(k in b_lower for k in ["legal", "privacy"]):
+                            # A 경로 저장
+                            results["activities"].append({
+                                "path": path,  
+                                "reason": f"Navigated to privacy-related Activity ({b_path})",
+                                "snippet": "\t(Activity Navigation)"  # extract_snippet_index(content, index)
+                            })
+
+                            # B 경로 저장
+                            results["activities"].append({
+                                "path": b_path,  
+                                "reason": f"Navigated from privacy-related Activity ({path})",
+                                "snippet": "\t(Activity Navigation)"  
+                            })
 
 def scan_kotlin_variable_keywords():
     """
@@ -814,6 +650,167 @@ def scan_kotlin_variable_keywords():
                     "snippet": extract_snippet_index(content, index)
                 })               
 
+# 3) HTML / 파일 로딩
+def scan_file_loading():
+    """
+    HTML 파일 로딩 코드 탐지
+    (WebView, openFile, loadUrl 등)
+    """
+    var_map = build_global_var_map()
+
+    pattern = re.compile(
+        r'\b(\w+)\.(loadUrl|openFile|view)\s*\(',
+        re.IGNORECASE
+    )
+
+    for root, f in walk_files():
+        if not f.endswith((".java", ".kt")):
+            continue
+
+        path = os.path.join(root, f)
+        content = read_file(path)
+
+        for m in pattern.finditer(content):
+            obj = m.group(1)
+            func = m.group(2)
+
+            # 괄호 기반 arg 추출
+            start = m.end() - 1
+            arg = extract_args(content, start)
+
+            args_list = split_args(arg)
+
+            values_to_check = []
+
+            for a in args_list:
+                value_to_check = None
+
+                # 1. 문자열 직접 전달
+                # ex) loadUrl("privacy.html")
+                str_match = re.match(r'["\'](.*?)["\']', a)
+                if str_match:
+                    value_to_check = str_match.group(1)
+
+                # 2. 단순 변수
+                # ex) String PRIVACY_URI = "privacy.html";
+                #     loadUrl(PRIVACY_URI);
+                elif a in var_map:
+                    value_to_check = var_map[a]
+
+                # 3. 클래스 변수
+                # ex) public static final String PRIVACY_URI = "privacy.html";
+                #     loadUrl(Const.PRIVACY_URI);
+                else:
+                    member_match = re.match(r'(\w+)\.(\w+)', a)
+                    if member_match:
+                        var_name = member_match.group(2)
+                        if var_name in var_map:
+                            value_to_check = var_map[var_name]
+
+                # 4. Uri.parse(...)
+                # ex) Helper.view(ctx, Uri.parse(Const.PRIVACY_URI), false)
+                uri_match = re.search(r'Uri\.parse\(\s*([^)]+)\s*\)', a)
+
+                if uri_match:
+                    inner = uri_match.group(1).strip()
+
+                    # ex) Uri.parse("privacy.html")
+                    str_match = re.match(r'["\'](.*?)["\']', inner)
+                    if str_match:
+                        value_to_check = str_match.group(1)
+
+                    # ex) Uri.parse(PRIVACY_URI)
+                    elif inner in var_map:
+                        value_to_check = var_map[inner]
+
+                    # ex) Uri.parse(Const.PRIVACY_URI)
+                    else:
+                        member_match = re.match(r'(\w+)\.(\w+)', inner)
+                        if member_match:
+                            var_name = member_match.group(2)
+                            if var_name in var_map:
+                                value_to_check = var_map[var_name]
+
+                if value_to_check:
+                    values_to_check.append(value_to_check)
+
+            # 최종 필터
+            for v in values_to_check:
+                v_lower = v.lower()
+
+                if "privacy" in v_lower and (
+                    v_lower.startswith("http") or ".html" in v_lower or "/" in v_lower
+                ):
+                    results["file_loads"].append({
+                        "path": path,
+                        "reason": f"{func} -> {v}",
+                        "snippet": extract_snippet_index(content, m.start())
+                    })
+
+# 4) Gradle
+def scan_gradle():
+    """
+    Gradle에서 markdown → html 변환 로직 탐지
+    """
+    for root, f in walk_files():
+        if not f.endswith(".gradle"):
+            continue
+
+        path = os.path.join(root, f)
+        content = read_file(path)
+
+        content_clean = re.sub(
+            r'(//.*?$|/\*.*?\*/)',
+            lambda m: ' ' * len(m.group()),
+            content,
+            flags=re.MULTILINE | re.DOTALL
+        )   # 주석 제거
+
+        seen = set()
+
+        blocks = extract_blocks(content_clean)
+
+        for block in blocks:
+            block_lower = block.lower()
+
+            # dependency 제거
+            if re.search(r'\b(implementation|api|compile|classpath)\b', block_lower):
+                continue
+
+            # 핵심 조건
+            if (
+                ("markdown" in block_lower or re.search(r'\.md\b', block_lower))
+                and
+                ("html" in block_lower or re.search(r'\.html\b', block_lower))
+            ):
+                snippet = block
+
+                if snippet in seen:
+                    continue
+
+                seen.add(snippet)
+
+                results["gradle"].append({
+                    "path": path,
+                    "reason": "markdown → html transformation",
+                    "snippet": snippet
+                })
+
+# 5) 문서 파일 
+def scan_docs():
+    """
+    실제 privacy 문서 파일 탐지
+    (.md, .html, .txt)
+    """
+    for root, f in walk_files():
+        if f.lower().endswith((".md", ".html", ".txt")):
+            if "privacy" in f.lower():
+                results["docs"].append({
+                    "path": os.path.join(root, f),
+                    "reason": "privacy keyword in filename",
+                    "snippet": "\t(File Name Matching)"
+                })
+
 
 # ==============================
 # 판단 로직
@@ -828,55 +825,62 @@ def is_html_based():
 # 실행
 # ==============================
 
-# 자바
-scan_xml_intents()
-scan_activities()
-scan_file_loading()
-scan_gradle()
-scan_docs()
-# 코틀린
-scan_kotlin_variable_keywords()
+def run_scan(project_root):
+    global PROJECT_ROOT
+    PROJECT_ROOT = project_root
 
-# HTML 기반이면 fallback 스캔 생략
-if is_html_based():
-    print("\n[INFO] HTML 기반 privacy 탐지됨 → 추가 스캔 생략")
-else:
-    scan_activity_navigation()
-    scan_layout_strings()
-    scan_string_references()
+    # 초기화
+    for k in results:
+        results[k] = []
+
+    # 자바
+    scan_xml_intents()
+    scan_activities()
+    scan_file_loading()
+    scan_gradle()
+    scan_docs()
+    # 코틀린
+    scan_kotlin_variable_keywords()
+
+    # HTML 기반이면 fallback 스캔 생략
+    if is_html_based():
+        print("\n[INFO] HTML 기반 privacy 탐지됨 → 추가 스캔 생략")
+    else:
+        scan_activity_navigation()
+        scan_layout_strings()
+        scan_string_references()
+
+    return results
 
 
 # ==============================
 # 결과 출력
 # ==============================
 
-print(f"\n=== Privacy Policy 탐지 결과 ({PROJECT_ROOT}) ===\n")
+def print_results(results, project_root):
+    print(f"\n=== Privacy Policy 탐지 결과 ({project_root}) ===\n")
 
-seen = set()
-unique_results = []
+    seen = set()
+    unique_results = []
 
-for key in results:
-    for item in results[key]:
-        identifier = (item["path"], item["reason"], item["snippet"])
+    for key in results:
+        for item in results[key]:
+            identifier = (item["path"], item["reason"], item["snippet"])
+            if identifier not in seen:
+                seen.add(identifier)
+                unique_results.append((key, item))
 
-        if identifier not in seen:
-            seen.add(identifier)
-            unique_results.append((key, item))
+    for key, item in unique_results:
+        print(f" - {item['path']}")
+        print(f"   → type:{key}")
+        print(f"   → reason: {item['reason']}")
+        print("   → snippet: ")
+        print(item['snippet'])
+        print("\n")
 
-for key, item in unique_results:
-    print(f" - {item['path']}")
-    print(f"   → type:{key}")
-    print(f"   → reason: {item['reason']}")
-    print("   → snippet: ")
-    print(item['snippet'])
-    print("\n")
+    print("\n=== Path 기준 중복 제거 결과 ===\n")
 
-print("\n=== Path 기준 중복 제거 결과 ===\n")
+    unique_paths = set(item["path"] for _, item in unique_results)
 
-unique_paths = set()
-
-for key, item in unique_results:
-    unique_paths.add(item["path"])
-
-for path in sorted(unique_paths):
-    print(" -", path)
+    for path in sorted(unique_paths):
+        print(" -", path)
