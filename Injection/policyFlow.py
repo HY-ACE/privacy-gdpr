@@ -603,6 +603,19 @@ def scan_string_references():
                                 "snippet": extract_snippet_index(layout_content, layout_index)
                             })
 
+def is_excluded_line(content, index):
+    """import / package 라인 제외"""
+    line_start = content.rfind("\n", 0, index) + 1
+    line_end = content.find("\n", index)
+    if line_end == -1:
+        line_end = len(content)
+
+    line = content[line_start:line_end].strip()
+
+    return (
+        line.startswith("import ") or
+        line.startswith("package ")
+    )
 
 def scan_kotlin_variable_keywords():
     """
@@ -686,14 +699,23 @@ def scan_kotlin_variable_keywords():
                 content,
                 flags=re.DOTALL
             )   # 문자열 공백 치환 
+            content_no_strings = re.sub(
+                r'(//.*?$|/\*.*?\*/)',
+                lambda m: ' ' * len(m.group()),
+                content_no_strings,
+                flags=re.MULTILINE | re.DOTALL
+            )   # 주석 제거
+
             pattern_3 = r'\b[A-Za-z_]\w*\b'
             matches_3 = re.finditer(pattern_3, content_no_strings, re.IGNORECASE)
-
             
             for m in matches_3:
                 match = m.group()
 
                 index = m.start()
+                
+                if is_excluded_line(content, index):
+                    continue
 
                 matched_keywords = [k for k in KEYWORDS if k.lower() in match.lower()]
                 if not matched_keywords:
