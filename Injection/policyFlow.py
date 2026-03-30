@@ -437,7 +437,7 @@ def scan_string_references():
                             results["docs"].append({
                                 "path": string_xml_path,
                                 "reason": f"String '{name}' contains keywords {matched_keywords}",
-                                "snippet": extract_snippet_index(content, index)
+                                "snippet": block
                             })
 
                         # layout 결과 (정확한 위치 기반)
