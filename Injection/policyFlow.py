@@ -492,24 +492,76 @@ def scan_file_loading():
                     })
 
 
+def extract_blocks(content):
+    blocks = []
+    pattern = re.finditer(r'(tasks\.register\s*\(|task\s+\w+\s*\{)', content)
+
+    for m in pattern:
+        start = m.start()
+        brace_count = 0
+        i = content.find('{', start)
+
+        if i == -1:
+            continue
+
+        for j in range(i, len(content)):
+            if content[j] == '{':
+                brace_count += 1
+            elif content[j] == '}':
+                brace_count -= 1
+                if brace_count == 0:
+                    blocks.append(content[start:j+1])
+                    break
+
+    return blocks
+
 def scan_gradle():
     """
     Gradle에서 markdown → html 변환 로직 탐지
     """
     for root, f in walk_files():
-        if f.endswith(".gradle"):
-            path = os.path.join(root, f)
-            content = read_file(path)
+        if not f.endswith(".gradle"):
+            continue
 
-            for k in ["markdown", "html"]:
-                for m in re.finditer(re.escape(k), content, re.IGNORECASE):
-                    index = m.start()
+        path = os.path.join(root, f)
+        content = read_file(path)
 
-                    results["gradle"].append({
-                        "path": path,
-                        "reason": f"{k} usage in gradle",
-                        "snippet": extract_snippet_index(content, index)
-                    })
+        content_clean = re.sub(
+            r'(//.*?$|/\*.*?\*/)',
+            lambda m: ' ' * len(m.group()),
+            content,
+            flags=re.MULTILINE | re.DOTALL
+        )   # 주석 제거
+
+        seen = set()
+
+        blocks = extract_blocks(content_clean)
+
+        for block in blocks:
+            block_lower = block.lower()
+
+            # dependency 제거
+            if re.search(r'\b(implementation|api|compile|classpath)\b', block_lower):
+                continue
+
+            # 핵심 조건
+            if (
+                ("markdown" in block_lower or re.search(r'\.md\b', block_lower))
+                and
+                ("html" in block_lower or re.search(r'\.html\b', block_lower))
+            ):
+                snippet = block
+
+                if snippet in seen:
+                    continue
+
+                seen.add(snippet)
+
+                results["gradle"].append({
+                    "path": path,
+                    "reason": "markdown → html transformation",
+                    "snippet": snippet
+                })
 
 
 def scan_docs():
