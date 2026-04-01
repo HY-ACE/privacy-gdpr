@@ -1,3 +1,4 @@
+from datetime import datetime
 import sys
 import os
 from policyFlow import run_scan, print_results
@@ -30,8 +31,16 @@ def main():
     model_name = "gemini-2.5-flash"
     model = genai.GenerativeModel(f"models/{model_name}")
 
-    policy_file, access_path = policy_access_noncompliance(model, project_root, results)    # 접근 경로 관련
-    policy_content_noncompliance(model, project_root, results, policy_file)                 # policy 내용 관련
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")    
+    inject_dir = os.path.join(os.path.dirname(project_root), f"injection_{timestamp}")
+    os.makedirs(inject_dir, exist_ok=True)
+
+    policy_file = policy_access_noncompliance(                      # 접근 경로 관련
+        model, project_root, results, inject_dir
+    )    
+    policy_content_noncompliance(                                   # policy 내용 관련
+        model, project_root, results, policy_file, inject_dir
+    )                 
 
 
 if __name__ == "__main__":

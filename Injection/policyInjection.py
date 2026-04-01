@@ -55,7 +55,7 @@ def safe_copy_project(src_root, dst_root):
     
 def parse_response(project_root, response):
     # Privacy Policy 경로 추출
-    policy_pattern = r'Privacy Policy 내용:[^\n]*\n\s*`?([\w:/\\.-]+?\.\w+)`?'
+    policy_pattern = r'Privacy Policy 내용:[^\n`]*`?\s*([\w:/\\.-]+\.\w+)'
     policy_match = re.search(policy_pattern, response, re.MULTILINE)
 
     if policy_match:
@@ -106,15 +106,10 @@ def smart_replace(content, pattern, replace):
         return content
 
 
-def policy_access_injection(project_root, tasks):
+def policy_access_injection(project_root, tasks, inject_dir):
     base_name = os.path.basename(project_root.rstrip("\\/"))
-    parent_dir = os.path.dirname(project_root)
 
     results = []
-
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    inject_dir = os.path.join(parent_dir, f"injection_{timestamp}")
-    os.makedirs(inject_dir, exist_ok=True)
 
     for i, task in enumerate(tasks, start=1):
         if str(task.get("possible")).lower() != "true":
@@ -177,7 +172,7 @@ def policy_access_injection(project_root, tasks):
 
     return results
 
-def policy_access_noncompliance(model, project_root, results):
+def policy_access_noncompliance(model, project_root, results, inject_dir):
     prompt = f"""
 {results}
 안드로이드 프로젝트에서 privacy policy를 흐름을 알기 위한 후보 코드 파일과 스니펫을 다음과 같이 얻었다.
@@ -230,15 +225,15 @@ Privacy Policy 내용: (앱에 표시되는 내용을 수정할 수 있는 파�
     print("[+] 작업 수:", len(tasks))
     #print(tasks) 
     
-    paths = policy_access_injection(project_root, tasks)
+    paths = policy_access_injection(project_root, tasks, inject_dir)
     print("\n[+] 생성된 프로젝트들:")
     for p in paths:
         print(p)
 
-    return policy_path, paths
+    return policy_path
 
 
-def policy_content_injection(project_root, tasks, target_file_path):
+def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
     # 파일 존재 여부 확인
     if not os.path.isabs(target_file_path):
         # 상대 경로로 들어왔을 경우를 대비해 절대 경로로 변환
@@ -249,19 +244,14 @@ def policy_content_injection(project_root, tasks, target_file_path):
         return []
 
     base_name = os.path.basename(project_root.rstrip("\\/"))
-    parent_dir = os.path.dirname(project_root)
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    inject_dir = os.path.join(parent_dir, f"injection_{timestamp}")
-    
-    os.makedirs(inject_dir, exist_ok=True)
+
+    results = []
     
     # 두 경로 사이의 상대 경로 계산
     file_name = os.path.relpath(target_file_path, project_root)
 
     with open(target_file_path, "r", encoding="utf-8") as f:
         content = f.read()
-
-    results = []
 
     for i, task in enumerate(tasks, start=1):
         if str(task.get("find")).lower() != "true":
@@ -274,7 +264,7 @@ def policy_content_injection(project_root, tasks, target_file_path):
         if pattern in content:
             new_content = content.replace(pattern, replace)
             
-            new_project_name = f"{base_name}_{id}_{i}"
+            new_project_name = f"{base_name}_{i}_{id}"
             copied_root = os.path.join(inject_dir, new_project_name)
             
             errors = safe_copy_project(project_root, copied_root)
@@ -299,7 +289,7 @@ def policy_content_injection(project_root, tasks, target_file_path):
     return results
 
 
-def policy_content_noncompliance(model, project_root, results, policy_file):
+def policy_content_noncompliance(model, project_root, results, policy_file, inject_dir):
     # policy_file 있을 때랑 없을때 프롬프트 다르게 요청
     if policy_file:
         try:
@@ -359,7 +349,7 @@ replace는 빈 문자열로 하거나 GDPR에 위반될 수 있는 문장으로 
         print(project_root)
         print(policy_file)
         
-        paths = policy_content_injection(project_root, tasks, policy_file)
+        paths = policy_content_injection(project_root, tasks, policy_file, inject_dir)
         print("\n[+] 생성된 프로젝트들:")
         for p in paths:
             print(p)
