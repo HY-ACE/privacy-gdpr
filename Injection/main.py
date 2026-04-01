@@ -1,7 +1,7 @@
 import sys
 import os
 from policyFlow import run_scan, print_results
-from policyInjection import policy_access_noncompliance
+from policyInjection import policy_access_noncompliance, policy_content_noncompliance
 
 from dotenv import load_dotenv
 import google.generativeai as genai
@@ -30,8 +30,8 @@ def main():
     model_name = "gemini-2.5-flash"
     model = genai.GenerativeModel(f"models/{model_name}")
 
-    # model과 프로젝트 경로를 전해줘서 llm 요청하는 함수
-    analysis = policy_access_noncompliance(model, project_root, results)
+    policy_file, access_path = policy_access_noncompliance(model, project_root, results)    # 접근 경로 관련
+    policy_content_noncompliance(model, project_root, results, policy_file)                 # policy 내용 관련
 
 
 if __name__ == "__main__":
