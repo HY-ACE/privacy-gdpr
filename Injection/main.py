@@ -1,6 +1,10 @@
 import sys
 import os
 from policyFlow import run_scan, print_results
+from policyInjection import policy_access_noncompliance
+
+from dotenv import load_dotenv
+import google.generativeai as genai
 
 def main():
     if len(sys.argv) < 2:
@@ -13,8 +17,21 @@ def main():
         print(f"경로가 존재하지 않습니다: {project_root}")
         sys.exit(1)
 
+    # 1) 프로젝트 스캔
     results = run_scan(project_root)
-    print_results(results, project_root)
+    #print_results(results, project_root)
+
+    # 2) Policy - LLM 요청 
+    load_dotenv("./.env")  
+    api_key = os.getenv("GOOGLE_API_KEY")
+
+    genai.configure(api_key=api_key)
+
+    model_name = "gemini-2.5-flash"
+    model = genai.GenerativeModel(f"models/{model_name}")
+
+    # model과 프로젝트 경로를 전해줘서 llm 요청하는 함수
+    analysis = policy_access_noncompliance(model, project_root, results)
 
 
 if __name__ == "__main__":
