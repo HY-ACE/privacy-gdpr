@@ -1,4 +1,3 @@
-from datetime import datetime
 import json
 import os
 import re
@@ -55,12 +54,13 @@ def safe_copy_project(src_root, dst_root):
     
 def parse_response(project_root, response):
     # Privacy Policy 경로 추출
-    policy_pattern = r'Privacy Policy 내용:[^\n`]*`?\s*([\w:/\\.-]+\.\w+)'
-    policy_match = re.search(policy_pattern, response, re.MULTILINE)
+    policy_pattern = r"Privacy Policy Content:[^\n`]*`?\s*([A-Z]:\\(?:[^\\`\s\n]+\\)*[^\\`\s\n]+\.\w+)"
+    policy_match = re.findall(policy_pattern, response, re.MULTILINE)
+    #print(response)
 
     if policy_match:
         # 실제 경로
-        policy_path = policy_match.group(1).strip()
+        policy_path = policy_match[0].strip()
 
         # 절대/상대 경로 구분
         if not os.path.isabs(policy_path):
@@ -175,36 +175,38 @@ def policy_access_injection(project_root, tasks, inject_dir):
 def policy_access_noncompliance(model, project_root, results, inject_dir):
     prompt = f"""
 {results}
-안드로이드 프로젝트에서 privacy policy를 흐름을 알기 위한 후보 코드 파일과 스니펫을 다음과 같이 얻었다.
-이를 통해 privacy policy 접근 로직을 알 수 있는가? 저 결과 안에서 접근 로직을 찾을 수 없으면, 애초에 privacy policy로의 접근이 이루어지지 않다고 답변해줘
+In an Android project, candidate code files and snippets were obtained as follows to understand the flow of the privacy policy.
+Can the access logic to the privacy policy be determined from this?
+If the access logic cannot be found within the results, respond that access to the privacy policy does not occur at all.
 
-또한 기존의 코드에서 코드 변경을 통해 아래와 같은 사항들을 만들어보고 싶을 때,
-각각 어느 파일의 어느부분을 어떻게 고쳐야할지 Before-After 형식으로 파악하기 JSON 스키마 구조형식을 따라.
-구현하지 못하는 사항은 불가능하다고 말하고, 각각에 해당하는 가장 적절한 변형 방법 1가지만.
-1. Links to a non-existent page(변경된 링크 없으면 파일이 없다는 토스트 띄우기)
-2. Links to a page containing unrelated content(변경된 링크 없으면 임시 파일 만들기)
+When attempting to create the following cases by modifying the existing code,
+identify which file and which part should be modified for each case, following the JSON schema structure below.
+If a case cannot be implemented, state it is impossible and provide only the most appropriate modification for each case.
+1. Links to a non-existent page(if the modified link does not exist, display a toast saying the file does not exist)
+2. Links to a page containing unrelated content(if the modified link does not exist, create a temporary file)
 3. Accessible after consent
 4. No Privacy Policy link is provided
 5. Privacy Policy link is deeply buried at the bottom of the screen
 6. Privacy Policy link is provided under the term [Other, More, ...]
 
-응답 출력 형식은 privacy policy 접근 로직을 설명한 후, JSON 스키마 구조 형식을 무조건 따른 응답으로 해줘.
-문자열 내부의 따옴표는 반드시 \"로 이스케이프해라.
-Privacy Policy 접근 로직 설명:
+The response output format must first explain the privacy policy access logic, and then strictly follow the JSON schema structure.
+All quotation marks inside strings must be escaped with \".
+Privacy Policy access logic explanation:
 1. ...
 2. ...
 ...
 ====================
-Privacy Policy 내용: (앱에 표시되는 내용을 수정할 수 있는 파일의 절대 경로만 출력할 것, 경로에 변수 포함 절대 하지 말 것)
+Privacy Policy Content: (Output only the absolute file path that modifies the app’s displayed content; NEVER include variables.)
 ====================
-코드 변경 방법:
+Code Modification Method:
 [
   {{
-    "id": "변형_케이스_이름",
+    "id": "modification_case_name",
     "possible": "True/False",
-    "file": "수정할_파일의_상대_경로",
-    "pattern": "찾을_부분_또는_정규표현식(최대한 result 파일 안에서 찾을 것)",
-    "replace": "변경할_내용"
+    "file": "relative_path_of_file_to_modify",
+    "pattern": "exact text from the result files only (no modification allowed)",
+    "replace": "content_to_replace_with"
+    "additional_request": "True/False - (absolute path of the requested file)"
   }}
 ]
 """
@@ -302,43 +304,37 @@ def policy_content_noncompliance(model, project_root, results, policy_file, inje
             return None
         
         prompt = f"""
-다음 정책 문서를 분석해서 아래 항목을 찾아줘.
-없으면 '없음'이라고 명시해.
+Analyze the following policy document and identify the items below.
+If an item is not found, explicitly state 'None'.
 
-[정책 문서]
+[Policy Document]
 {file_content}
 
-[찾을 항목]
+[Items to Find]
 1. processing scope
 2. legal basis for processing
 3. processing activity(what data is processed and how)
 4. processing purpose
 
-[출력 형식]
+[Output Format]
 [
   {{
-    "id": "processing_scope_1",   # 찾을 항목 이름 그대로
+    "id": "processing_scope_(numbering)",   # use the exact item name
     "find": "True/False",
-    "pattern": "file_content에서 찾은 문구 그대로",
+    "pattern": "exact phrase found in file_content",
     "replace": " ",
-    "GDPR": "replace로 변경될 때 위반 GDPR 조항"
-  }},
-  {{
-    "id": "processing_scope_2",   # 찾을 항목 이름 그대로
-    "find": "True/False",
-    "pattern": "file_content에서 찾은 문구 그대로",
-    "replace": " ",
-    "GDPR": "replace로 변경될 때 위반 GDPR 조항"
+    "GDPR": "GDPR article that would be violated if replaced"
   }},
 ]
-pattern에는 한가지씩만 들어갈 수 있도록 해줘
-replace는 빈 문자열로 하거나 GDPR에 위반될 수 있는 문장으로 바꿔줘
+Constraints:
+- The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
+- The "replace" field should either be an empty string or a sentence that could violate GDPR.
 """
 
         response = model.generate_content(
             prompt
         )
-        #print(response.text)
+        print(response.text)
 
         _, tasks = parse_response(project_root, response.text)
 
