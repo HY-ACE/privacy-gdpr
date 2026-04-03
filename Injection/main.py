@@ -35,6 +35,10 @@ def main():
     inject_dir = os.path.join(os.path.dirname(project_root), f"injection_{timestamp}")
     os.makedirs(inject_dir, exist_ok=True)
 
+    # LLM 응답 기록용
+    output_path = os.path.join(inject_dir, f"llm_{timestamp}.txt")
+    sys.stdout = open(output_path, "w")
+
     policy_file = policy_access_noncompliance(                      # 접근 경로 관련
         model, project_root, results, inject_dir
     )    

@@ -214,7 +214,7 @@ Code Modification Method:
     response = model.generate_content(
         prompt
     )
-    #print(response.text)
+    print(response.text)
     
     policy_path, tasks = parse_response(project_root, response.text)
 
@@ -337,7 +337,7 @@ Constraints:
         response = model.generate_content(
             prompt
         )
-        #print(response.text)
+        print(response.text)
 
         _, tasks = parse_response(project_root, response.text)
 
