@@ -54,7 +54,7 @@ def safe_copy_project(src_root, dst_root):
     
 def parse_response(project_root, response):
     # Privacy Policy 경로 추출
-    policy_pattern = r"Privacy Policy Content:[^\n`]*`?\s*([A-Z]:\\(?:[^\\`\s\n]+\\)*[^\\`\s\n]+\.\w+)"
+    policy_pattern = r"Privacy Policy Content:(?:[\s\S]*?)([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
     policy_match = re.findall(policy_pattern, response, re.MULTILINE)
     #print(response)
 
@@ -196,7 +196,7 @@ Privacy Policy access logic explanation:
 2. ...
 ...
 ====================
-Privacy Policy Content: (Output only the absolute file path that modifies the app’s displayed content; NEVER include variables.)
+Privacy Policy Content: (Output only the absolute file path of the original source (e.g., source file, not generated output) that defines the app’s displayed content; do not include variables.)
 ====================
 Code Modification Method:
 [
@@ -321,20 +321,23 @@ If an item is not found, explicitly state 'None'.
   {{
     "id": "processing_scope_(numbering)",   # use the exact item name
     "find": "True/False",
-    "pattern": "exact phrase found in file_content",
+    "pattern": "exact phrase found in [Policy Document]",
     "replace": " ",
     "GDPR": "GDPR article that would be violated if replaced"
   }},
 ]
 Constraints:
 - The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
+- The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
+- The "pattern" must be a direct substring of file_content (character-by-character identical).
+- If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
 - The "replace" field should either be an empty string or a sentence that could violate GDPR.
 """
 
         response = model.generate_content(
             prompt
         )
-        print(response.text)
+        #print(response.text)
 
         _, tasks = parse_response(project_root, response.text)
 
