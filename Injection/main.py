@@ -42,6 +42,9 @@ def main():
     policy_root, access_type, original_url, policy_content = policy_access_noncompliance(                      # 접근 경로 관련
         model, project_root, results, inject_dir
     )    
+    if not policy_root:
+        return 
+    print("[INFO] Policy Content Injection 수행!", file=sys.stderr)
     policy_content_noncompliance(                                   # policy 내용 관련
         model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir
     )                 

@@ -55,7 +55,7 @@ def safe_copy_project(src_root, dst_root):
     
 def parse_response(project_root, response):
     # 1. Privacy Policy Access Root 경로 추출
-    root_pattern = r"Privacy Policy Root:(?:[\s\S]*?)([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
+    root_pattern = r"Privacy Policy Root:(?:(?!Type:)[\s\S])*?([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
     root_match = re.search(root_pattern, response, re.MULTILINE)
 
     policy_root = None
@@ -92,7 +92,7 @@ def parse_response(project_root, response):
         print("[INFO] Original URL 정보를 찾을 수 없습니다.")
 
     # 4. Privacy Polic Content 경로 추출
-    content_pattern = r"Privacy Policy Content:(?:[\s\S]*?)([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
+    content_pattern = r"Privacy Policy Content:(?:(?!=====)[\s\S])*?([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
     content_match = re.search(content_pattern, response, re.MULTILINE)
     
     policy_content = None
@@ -225,6 +225,7 @@ Privacy Policy access logic explanation:
 2. ...
 ...
 ====================
+If there is no Privacy Policy access logic, do not fabricate or infer anything. Mark all related fields as N/A.
 Privacy Policy Root: (Output the absolute file path of the primary source definition for the Privacy Policy. 
 1. If the app displays a local file, output the path of the original raw source (e.g., .md or .html before build/copying) that the build system consumes. 
 2. If the app accesses a remote URL, output the path of the source code file where that URL string constant is explicitly defined. 
@@ -260,6 +261,23 @@ Code Modification Method:
     if not isinstance(tasks, (dict, list)):
         print("파싱 실패")
         return 
+
+    if not policy_root:
+        base_name = os.path.basename(project_root.rstrip("\\/"))
+        new_project_name = f"{base_name}_no_access(initial)"
+        
+        copied_root = os.path.join(inject_dir, new_project_name)
+
+        errors = safe_copy_project(project_root, copied_root)
+
+        if errors:
+            print(f"[WARN] 일부 파일 복사 실패: {len(errors)}개")
+            # 디버깅 출력
+            # for e in errors[:10]:
+            #     print(e)
+
+        print(f"\n[+] 복사 완료: {copied_root}")
+        return policy_root, access_type, original_url, policy_content
         
     print("[INFO] JSON 파싱 성공")
     print("[+] 작업 수:", len(tasks))
