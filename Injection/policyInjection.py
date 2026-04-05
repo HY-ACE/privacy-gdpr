@@ -333,27 +333,13 @@ def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
 
     return results
 
-
-def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir):
-    # Privacy Policy 로컬 리소스 방식
-    if policy_root and access_type == "1":
-        # 로컬 파일의 내용 변조 
-        print(f"상태: 로컬 원본 파일({policy_root})을 수정 모드로 엽니다.")
-        try:
-            # 절대 경로 그대로 사용
-            with open(policy_root, "r", encoding="utf-8") as f:
-                file_content = f.read()
-            #print(file_content)
-        except Exception as e:
-            print(f"파일 읽기 오류: {e}")
-            return None
-        
-        prompt = f"""
+def policy_content_request_and_inject(model, project_root, policy_content_path, content_text, inject_dir):
+    prompt = f""" 
 Analyze the following policy document and identify the items below.
 If an item is not found, explicitly state 'None'.
 
 [Policy Document]
-{file_content}
+{content_text}
 
 [Items to Find]
 1. processing scope
@@ -379,21 +365,34 @@ Constraints:
 - The "replace" field should either be an empty string or a sentence that could violate GDPR.
 """
 
-        response = model.generate_content(
-            prompt
-        )
-        print(response.text)
+    response = model.generate_content(prompt)
+    print(response.text)
 
-        _, _, _, _, tasks = parse_response(project_root, response.text)
+    _, _, _, _, tasks = parse_response(project_root, response.text)
 
-        print("[INFO] JSON 파싱 성공")
-        print("[+] 작업 수:", len(tasks))
-        #print(tasks) 
+    print("[INFO] JSON 파싱 성공")
+    print("[+] 작업 수:", len(tasks))
+    #print(tasks) 
+    
+    paths = policy_content_injection(project_root, tasks, policy_content_path, inject_dir)
+    print("\n[+] 생성된 프로젝트들:")
+    for p in paths:
+        print(p)
+
+def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir):
+    # Privacy Policy 로컬 리소스 방식
+    if policy_root and access_type == "1":
+        # 로컬 파일의 내용 변조 
+        print(f"상태: 로컬 원본 파일({policy_root})을 수정 모드로 엽니다.")
+        try:
+            with open(policy_root, "r", encoding="utf-8") as f:
+                file_content = f.read()
+            #print(file_content)
+        except Exception as e:
+            print(f"파일 읽기 오류: {e}")
+            return None
         
-        paths = policy_content_injection(project_root, tasks, policy_root, inject_dir)
-        print("\n[+] 생성된 프로젝트들:")
-        for p in paths:
-            print(p)
+        policy_content_request_and_inject(model, project_root, policy_root, file_content, inject_dir)
 
     # Privacy Policy 원격 URL 방식
     elif policy_root and access_type == "2":
@@ -502,53 +501,7 @@ Constraints:
         else:
             print("[WARN] Original Privacy Policy URL not found", file=sys.stderr)
 
-        prompt = f"""
-Analyze the following policy document and identify the items below.
-If an item is not found, explicitly state 'None'.
-
-[Policy Document]
-{content_text}
-
-[Items to Find]
-1. processing scope
-2. legal basis for processing
-3. processing activity(what data is processed and how)
-4. processing purpose
-
-[Output Format]
-[
-  {{
-    "id": "processing_scope_(numbering)",   # use the exact item name
-    "find": "True/False",
-    "pattern": "exact phrase found in [Policy Document]",
-    "replace": " ",
-    "GDPR": "GDPR article that would be violated if replaced"
-  }},
-]
-Constraints:
-- The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
-- The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
-- The "pattern" must be a direct substring of file_content (character-by-character identical).
-- If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
-- The "replace" field should either be an empty string or a sentence that could violate GDPR.
-"""
-
-        response = model.generate_content(
-            prompt
-        )
-        print(response.text)
-
-        _, _, _, _, tasks = parse_response(project_root, response.text)
-
-        print("[INFO] JSON 파싱 성공")
-        print("[+] 작업 수:", len(tasks))
-        #print(tasks) 
-        
-        print(target_html_path)
-        paths = policy_content_injection(project_root, tasks, target_html_path, inject_dir)
-        print("\n[+] 생성된 프로젝트들:")
-        for p in paths:
-            print(p)
+        policy_content_request_and_inject(model, project_root, target_html_path, content_text, inject_dir)
 
     else: 
         print("[INFO] Policy File 응답 없음")  
