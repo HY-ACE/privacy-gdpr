@@ -87,7 +87,7 @@ def read_file(path):
         return ""
 
 
-def extract_snippet_index(content, index, context_lines=2):
+def extract_snippet_index(content, index, context_lines=5):
     """
     keyword가 포함된 인덱스을 파라미터로 받아서 위아래 N줄 추출
     """
@@ -617,12 +617,14 @@ def scan_kotlin_variable_keywords():
                 content,
                 flags=re.DOTALL
             )   # 문자열 공백 치환 
+            '''
             content_no_strings = re.sub(
                 r'(//.*?$|/\*.*?\*/)',
                 lambda m: ' ' * len(m.group()),
                 content_no_strings,
                 flags=re.MULTILINE | re.DOTALL
             )   # 주석 제거
+            '''
 
             pattern_3 = r'\b[A-Za-z_]\w*\b'
             matches_3 = re.finditer(pattern_3, content_no_strings, re.IGNORECASE)
@@ -858,7 +860,7 @@ def run_scan(project_root):
 # ==============================
 
 def print_results(results, project_root):
-    print(f"\n=== Privacy Policy 탐지 결과 ({project_root}) ===\n")
+    print(f"\n=== Privacy Policy Detection Result ({project_root}) ===\n")
 
     seen = set()
     unique_results = []
@@ -878,7 +880,7 @@ def print_results(results, project_root):
         print(item['snippet'])
         print("\n")
 
-    print("\n=== Path 기준 중복 제거 결과 ===\n")
+    print("\n=== Path-Based Deduplication Result ===\n")
 
     unique_paths = set(item["path"] for _, item in unique_results)
 

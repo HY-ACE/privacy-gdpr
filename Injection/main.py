@@ -37,13 +37,13 @@ def main():
 
     # LLM 응답 기록용
     output_path = os.path.join(inject_dir, f"llm_{timestamp}.txt")
-    sys.stdout = open(output_path, "w")
+    sys.stdout = open(output_path, "w", encoding="utf-8")
 
-    policy_file = policy_access_noncompliance(                      # 접근 경로 관련
+    policy_root, access_type, original_url, policy_content = policy_access_noncompliance(                      # 접근 경로 관련
         model, project_root, results, inject_dir
     )    
     policy_content_noncompliance(                                   # policy 내용 관련
-        model, project_root, results, policy_file, inject_dir
+        model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir
     )                 
 
 

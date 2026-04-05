@@ -2,6 +2,7 @@ import json
 import os
 import re
 import shutil
+import sys
 
 
 EXCLUDE_DIRS = {
@@ -53,29 +54,57 @@ def safe_copy_project(src_root, dst_root):
 
     
 def parse_response(project_root, response):
-    # Privacy Policy 경로 추출
-    policy_pattern = r"Privacy Policy Content:(?:[\s\S]*?)([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
-    policy_match = re.findall(policy_pattern, response, re.MULTILINE)
-    #print(response)
+    # 1. Privacy Policy Access Root 경로 추출
+    root_pattern = r"Privacy Policy Root:(?:[\s\S]*?)([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
+    root_match = re.search(root_pattern, response, re.MULTILINE)
 
-    if policy_match:
-        # 실제 경로
-        policy_path = policy_match[0].strip()
+    policy_root = None
+    if root_match:
+        policy_root = root_match.group(1).strip()
 
         # 절대/상대 경로 구분
-        if not os.path.isabs(policy_path):
-            policy_path = os.path.join(project_root, policy_path.replace("/", os.sep))
-
-        file_exists = os.path.exists(policy_path)
-
-        print("경로 추출:", policy_path)
-        print("전체 경로:", policy_path)
-        print("파일 존재 여부:", file_exists)
+        if not os.path.isabs(policy_root):
+            policy_root = os.path.join(project_root, policy_root.replace("/", os.sep))
+        print("[INFO] Root 경로 추출:", policy_root)
     else:
-        policy_path = None
-        print("Privacy Policy 경로를 찾을 수 없습니다.")
+        print("[INFO] Privacy Policy Root를 찾을 수 없습니다.")
 
-    # JSON 추출
+    # 2. Type 추출
+    type_pattern = r"Type:\s*([12])"
+    type_match = re.search(type_pattern, response)
+    access_type = type_match.group(1) if type_match else None
+
+    if access_type:
+        print(f"[INFO] 추출된 Type: {access_type} ({'Local' if access_type == '1' else 'Remote'})")
+    else:
+        print("[INFO] Type 정보를 찾을 수 없습니다.")
+
+    # 3. Original URL 추출
+    url_pattern = r"Original URL:\s*(.+)"
+    url_match = re.search(url_pattern, response)
+    
+    original_url = None
+    if url_match:
+        # 양끝 공백 제거 및 혹시 모를 따옴표("), 괄호(()) 제거
+        original_url = url_match.group(1).strip().strip('"\'()')
+        print(f"[INFO] Original URL 추출: {original_url}")
+    else:
+        print("[INFO] Original URL 정보를 찾을 수 없습니다.")
+
+    # 4. Privacy Polic Content 경로 추출
+    content_pattern = r"Privacy Policy Content:(?:[\s\S]*?)([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
+    content_match = re.search(content_pattern, response, re.MULTILINE)
+    
+    policy_content = None
+    if content_match:
+        policy_content = content_match.group(1).strip()
+        if not os.path.isabs(policy_content):
+            policy_content = os.path.join(project_root, policy_content.replace("/", os.sep))
+        print("[INFO] Content 경로 추출:", policy_content)
+    else:
+        print("[INFO] Privacy Policy Content를 찾을 수 없습니다.")
+
+    # 5. JSON 추출
     json_pattern = r'\[\s*\{.*?\}\s*\]'
     json_match = re.search(json_pattern, response, re.DOTALL)
 
@@ -90,7 +119,7 @@ def parse_response(project_root, response):
     except json.JSONDecodeError:
         data = "파싱 오류"
 
-    return policy_path, data
+    return policy_root, access_type, original_url, policy_content, data
 
 
 def smart_replace(content, pattern, replace):
@@ -196,7 +225,13 @@ Privacy Policy access logic explanation:
 2. ...
 ...
 ====================
-Privacy Policy Content: (Output only the absolute file path of the original source (e.g., source file, not generated output) that defines the app’s displayed content; do not include variables.)
+Privacy Policy Root: (Output the absolute file path of the primary source definition for the Privacy Policy. 
+1. If the app displays a local file, output the path of the original raw source (e.g., .md or .html before build/copying) that the build system consumes. 
+2. If the app accesses a remote URL, output the path of the source code file where that URL string constant is explicitly defined. 
+Prioritize the "Source of Truth" that a developer would modify to update the policy's location or content. Do not include variables.)
+Type: 1 (Local raw source) / 2 (Remote URL constant)
+Original URL: (If Type is 2, output the exact, full URL string found in the source code. If Type is 1, output "N/A".)
+Privacy Policy Content: (Output the absolute file path of the actual file containing the full text or body of the privacy policy. For local files, this may be the same as the Root. For remote URLs, identify the local file in the repository that represents the content served at that URL.)
 ====================
 Code Modification Method:
 [
@@ -216,9 +251,12 @@ Code Modification Method:
     )
     print(response.text)
     
-    policy_path, tasks = parse_response(project_root, response.text)
+    policy_root, access_type, original_url, policy_content, tasks = parse_response(project_root, response.text)
 
-    print("[+] Policy 파일:", policy_path)
+    print("[+] Policy 출발점:", policy_root)
+    print("[+] Policy 타입:", access_type)
+    print("[+] Policy 원격 URL:", original_url)
+    print("[+] Policy 내용:", policy_content)
     if not isinstance(tasks, (dict, list)):
         print("파싱 실패")
         return 
@@ -232,7 +270,7 @@ Code Modification Method:
     for p in paths:
         print(p)
 
-    return policy_path
+    return policy_root, access_type, original_url, policy_content
 
 
 def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
@@ -262,11 +300,14 @@ def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
         id = task.get("id")
         pattern = task.get("pattern")
         replace = task.get("replace")
+
+        escaped_pattern = re.escape(pattern)
+        regex_pattern = escaped_pattern.replace(r"\ ", r"\s+")
         
-        if pattern in content:
-            new_content = content.replace(pattern, replace)
+        if re.search(regex_pattern, content):
+            new_content = re.sub(regex_pattern, replace, content)
             
-            new_project_name = f"{base_name}_{i}_{id}"
+            new_project_name = f"{base_name}_{id}"
             copied_root = os.path.join(inject_dir, new_project_name)
             
             errors = safe_copy_project(project_root, copied_root)
@@ -285,18 +326,22 @@ def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
             with open(output_file_path, "w", encoding="utf-8") as f:
                 f.write(new_content)
                 
-            print(f"[SUCCESS] 수정 완료: {output_file_path}")
+            print(f"[SUCCESS] {id}: {output_file_path}")
             results.append(copied_root)
+        else:
+            print(f"[FAIL] {id}: pattern에 맞는 내용을 찾지 못했습니다")
 
     return results
 
 
-def policy_content_noncompliance(model, project_root, results, policy_file, inject_dir):
-    # policy_file 있을 때랑 없을때 프롬프트 다르게 요청
-    if policy_file:
+def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir):
+    # Privacy Policy 로컬 리소스 방식
+    if policy_root and access_type == "1":
+        # 로컬 파일의 내용 변조 
+        print(f"상태: 로컬 원본 파일({policy_root})을 수정 모드로 엽니다.")
         try:
             # 절대 경로 그대로 사용
-            with open(policy_file, "r", encoding="utf-8") as f:
+            with open(policy_root, "r", encoding="utf-8") as f:
                 file_content = f.read()
             #print(file_content)
         except Exception as e:
@@ -339,16 +384,168 @@ Constraints:
         )
         print(response.text)
 
-        _, tasks = parse_response(project_root, response.text)
+        _, _, _, _, tasks = parse_response(project_root, response.text)
 
         print("[INFO] JSON 파싱 성공")
         print("[+] 작업 수:", len(tasks))
         #print(tasks) 
-
-        print(project_root)
-        print(policy_file)
         
-        paths = policy_content_injection(project_root, tasks, policy_file, inject_dir)
+        paths = policy_content_injection(project_root, tasks, policy_root, inject_dir)
+        print("\n[+] 생성된 프로젝트들:")
+        for p in paths:
+            print(p)
+
+    # Privacy Policy 원격 URL 방식
+    elif policy_root and access_type == "2":
+        # 원격 URL로 접근하는 앱을 로컬 환경으로 전환하여 Privacy Policy 내용 변조
+        print(f"상태: 원격 URL 방식을 로컬 파일 방식으로 변조합니다.")
+                    
+        # 1. policy_root 경로 기준으로 assets 경로 결정
+        if "src" in policy_root:
+            module_root = policy_root.split("src")[0]
+            if "commonMain" in policy_root or "shared" in policy_root:
+                # KMP 프로젝트: 안드로이드 리소스는 androidMain에 들어가야 빌드 시 포함됨
+                assets_dir = os.path.join(module_root, "src", "androidMain", "assets")
+            else:
+                # 일반 안드로이드 프로젝트
+                assets_dir = os.path.join(module_root, "src", "main", "assets")
+        else:
+            # 'src'를 찾을 수 없는 예외 상황을 위한 기본값 (안전장치)
+            print("[WARN] 'src' not found in the primary source file for the Privacy Policy", file=sys.stderr)
+            assets_dir = os.path.join(project_root, "app", "src", "main", "assets")
+
+        # 2. 결정된 경로에 폴더가 없으면 생성
+        if not os.path.exists(assets_dir):
+            os.makedirs(assets_dir, exist_ok=True)
+            print(f"새로운 Assets 폴더 생성됨: {assets_dir}")
+        else:
+            print(f"기존 Assets 폴더 사용: {assets_dir}")
+            
+        # 3. 로컬 HTML 생성
+        if os.path.exists(policy_content):
+            with open(policy_content, 'r', encoding='utf-8') as f:
+                content_text = f.read()
+        else:
+            content_text = f"""
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Privacy Policy - GDPR Compliant</title>
+<style>
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; line-height: 1.5; color: #24292e; padding: 24px; max-width: 800px; margin: 0 auto; }}
+    h1 {{ font-size: 1.5rem; border-bottom: 1px solid #e1e4e8; padding-bottom: 8px; color: #0366d6; }}
+    h2 {{ font-size: 1.25rem; margin-top: 24px; color: #24292e; }}
+    .box {{ background-color: #f6f8fa; border: 1px solid #d1d5da; padding: 16px; border-radius: 6px; margin: 16px 0; font-size: 0.9rem; }}
+    ul {{ padding-left: 20px; }}
+    li {{ margin-bottom: 8px; }}
+    footer {{ margin-top: 40px; font-size: 0.8rem; color: #6a737d; text-align: center; border-top: 1px solid #e1e4e8; padding-top: 16px; }}
+</style>
+</head>
+<body>
+<h1>Privacy Notice</h1>
+
+<div class="box">
+    <strong>GDPR Compliance Note:</strong> This is a generated privacy notice in accordance with Art. 12-14 GDPR. 
+    The original source file was not accessible at: <code>{os.path.basename(policy_content)}</code>.
+</div>
+
+<h2>1. Data Controller</h2>
+<p>The entity responsible for processing your data (the "Controller") is the developer. For inquiries, please contact us via the application's support channel.</p>
+
+<h2>2. Purpose and Legal Basis (Art. 6 GDPR)</h2>
+<p>We process your personal data based on the following legal grounds:</p>
+<ul>
+    <li><strong>Performance of a Contract:</strong> To provide the core functionalities of the app.</li>
+    <li><strong>Legitimate Interests:</strong> For analytics, debugging, and improving user experience.</li>
+    <li><strong>Consent:</strong> Where you have explicitly granted permission (e.g., for optional features).</li>
+</ul>
+
+<h2>3. Your Rights (Art. 15-21 GDPR)</h2>
+<p>As a data subject, you have the following rights under the GDPR:</p>
+<ul>
+    <li><strong>Right of Access:</strong> Obtain a copy of your stored data.</li>
+    <li><strong>Right to Rectification:</strong> Request correction of inaccurate data.</li>
+    <li><strong>Right to Erasure ("Right to be Forgotten"):</strong> Request deletion of your data.</li>
+    <li><strong>Right to Restrict Processing:</strong> Limit how we use your data.</li>
+    <li><strong>Right to Data Portability:</strong> Receive your data in a structured, machine-readable format.</li>
+</ul>
+
+<h2>4. Data Retention and Security</h2>
+<p>Personal data is stored only as long as necessary for the purposes mentioned above. We implement technical and organizational measures to protect your data against unauthorized access.</p>
+
+<footer>
+    <p>Generated on: 2026-04-05 | GDPR Compliant Template v1.0</p>
+    <p>Reference: {policy_content}</p>
+</footer>
+</body>
+</html>
+"""
+
+        target_html_path = os.path.join(assets_dir, "injected_privacy.html")
+        with open(target_html_path, 'w', encoding='utf-8') as f:
+            f.write(content_text)
+        print(f"결과: 로컬 HTML 생성 완료 -> {target_html_path}")
+
+        # 4. 소스 코드(Root)의 URL을 로컬 경로로 변경
+        with open(policy_root, 'r', encoding='utf-8') as f:
+            code = f.read()
+        
+        new_url = "file:///android_asset/injected_privacy.html"
+        
+        if original_url in code:
+            modified_code = code.replace(original_url, new_url)
+            with open(policy_root, 'w', encoding='utf-8') as f:
+                f.write(modified_code)
+            print(f"[SUCCESS] {os.path.basename(policy_root)} 내 URL 치환 완료")
+        else:
+            print("[WARN] Original Privacy Policy URL not found", file=sys.stderr)
+
+        prompt = f"""
+Analyze the following policy document and identify the items below.
+If an item is not found, explicitly state 'None'.
+
+[Policy Document]
+{content_text}
+
+[Items to Find]
+1. processing scope
+2. legal basis for processing
+3. processing activity(what data is processed and how)
+4. processing purpose
+
+[Output Format]
+[
+  {{
+    "id": "processing_scope_(numbering)",   # use the exact item name
+    "find": "True/False",
+    "pattern": "exact phrase found in [Policy Document]",
+    "replace": " ",
+    "GDPR": "GDPR article that would be violated if replaced"
+  }},
+]
+Constraints:
+- The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
+- The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
+- The "pattern" must be a direct substring of file_content (character-by-character identical).
+- If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
+- The "replace" field should either be an empty string or a sentence that could violate GDPR.
+"""
+
+        response = model.generate_content(
+            prompt
+        )
+        print(response.text)
+
+        _, _, _, _, tasks = parse_response(project_root, response.text)
+
+        print("[INFO] JSON 파싱 성공")
+        print("[+] 작업 수:", len(tasks))
+        #print(tasks) 
+        
+        print(target_html_path)
+        paths = policy_content_injection(project_root, tasks, target_html_path, inject_dir)
         print("\n[+] 생성된 프로젝트들:")
         for p in paths:
             print(p)
