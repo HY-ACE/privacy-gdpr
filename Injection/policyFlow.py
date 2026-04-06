@@ -750,9 +750,39 @@ def scan_file_loading():
                     })
 
 # 4) Gradle
+def remove_comments_safe(content):
+    # 1. 문자열 먼저 추출 (", ', """ 등)
+    string_pattern = r'(\".*?\"|\'.*?\')'
+    strings = []
+
+    def save_string(m):
+        strings.append(m.group())
+        return f"__STR{len(strings)-1}__"
+
+    content_tmp = re.sub(string_pattern, save_string, content, flags=re.DOTALL)
+
+    # 2. 주석 제거
+    comment_pattern = r'(//.*?$|/\*.*?\*/)'
+    content_tmp = re.sub(
+        comment_pattern,
+        lambda m: ' ' * len(m.group()),
+        content_tmp,
+        flags=re.MULTILINE | re.DOTALL
+    )
+
+    # 3. 문자열 복원
+    def restore_string(m):
+        idx = int(m.group(1))
+        return strings[idx]
+
+    content_clean = re.sub(r'__STR(\d+)__', restore_string, content_tmp)
+
+    return content_clean
+
 def scan_gradle():
     """
-    Gradle에서 markdown → html 변환 로직 탐지
+    1. 앱 코드에서 사용할 상수 값 buildConfigField에서 관련 변수 탐지
+    2. Gradle에서 markdown → html 변환 로직 탐지
     """
     for root, f in walk_files():
         if not f.endswith(".gradle"):
@@ -761,15 +791,30 @@ def scan_gradle():
         path = os.path.join(root, f)
         content = read_file(path)
 
-        content_clean = re.sub(
-            r'(//.*?$|/\*.*?\*/)',
-            lambda m: ' ' * len(m.group()),
-            content,
-            flags=re.MULTILINE | re.DOTALL
-        )   # 주석 제거
+        content_clean = remove_comments_safe(content)
 
         seen = set()
 
+        # 1.
+        lines = content_clean.splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            line_lower = line.lower()
+            if "buildconfigfield" in line_lower and ("privacy" in line_lower or "policy" in line_lower):
+                print(line)
+                index = sum(len(l) for l in lines[:i])  
+                snippet = extract_snippet_index(content, index, context_lines=2)
+                '''
+                print("==== snippet ====")
+                print(snippet)
+                print("=================")
+                '''
+                results["gradle"].append({
+                    "path": path,
+                    "reason": "Build config: privacy policy or markdown url",
+                    "snippet": snippet
+                })
+
+        # 2.
         blocks = extract_blocks(content_clean)
 
         for block in blocks:
