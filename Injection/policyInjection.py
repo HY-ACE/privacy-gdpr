@@ -351,8 +351,25 @@ def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
 
     return results
 
-def policy_content_request_and_inject(model, project_root, policy_content_path, content_text, inject_dir):
-    prompt = f""" 
+def policy_content_request_and_inject(model, prompt, project_root, policy_content_path, inject_dir):
+    response = model.generate_content(prompt)
+    print(response.text)
+
+    _, _, _, _, tasks = parse_response(project_root, response.text)
+
+    print("[INFO] JSON 파싱 성공")
+    print("[+] 작업 수:", len(tasks))
+    #print(tasks) 
+    
+    paths = policy_content_injection(project_root, tasks, policy_content_path, inject_dir)
+    print("\n[+] 생성된 프로젝트들:")
+    for p in paths:
+        print(p)
+
+def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir):
+    prompts = { 
+        "process_noncompliance":
+"""
 Analyze the following policy document and identify the items below.
 If an item is not found, explicitly state 'None'.
 
@@ -363,7 +380,8 @@ If an item is not found, explicitly state 'None'.
 1. processing scope
 2. legal basis for processing
 3. processing activity(what data is processed and how)
-4. processing purpose
+4. processing mechanism
+5. processing purpose
 
 [Output Format]
 [
@@ -381,23 +399,40 @@ Constraints:
 - The "pattern" must be a direct substring of file_content (character-by-character identical).
 - If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
 - The "replace" field should either be an empty string or a sentence that could violate GDPR.
+""", 
+        "other_noncompliance":
 """
+Analyze the following policy document and identify the items below.
+If an item is not found, explicitly state 'None'.
 
-    response = model.generate_content(prompt)
-    print(response.text)
+[Policy Document]
+{content_text}
 
-    _, _, _, _, tasks = parse_response(project_root, response.text)
+[Items to Find]
+1. Age-Related Notice: Adult-only or child/kid-specific notices, etc.
+2. Service Identity: Website owner, app developers, operators, or joint controllers, etc.
+3. Data storage: data retention period, deletion policies, etc. 
+4. Data usage: data transfer to third parties, lack of SDK data usage information(e.g., push notifications, ads), etc.
 
-    print("[INFO] JSON 파싱 성공")
-    print("[+] 작업 수:", len(tasks))
-    #print(tasks) 
-    
-    paths = policy_content_injection(project_root, tasks, policy_content_path, inject_dir)
-    print("\n[+] 생성된 프로젝트들:")
-    for p in paths:
-        print(p)
+[Output Format]
+[
+  {{
+    "id": "age_related_notice_(numbering)",   # use the exact item name
+    "find": "True/False",
+    "pattern": "exact phrase found in [Policy Document]",
+    "replace": " ",
+    "GDPR": "GDPR article that would be violated if replaced"
+  }},
+]
+Constraints:
+- The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
+- The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
+- The "pattern" must be a direct substring of file_content (character-by-character identical).
+- If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
+- The "replace" field should either be an empty string or a sentence that could violate GDPR.
+""",
+    }
 
-def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir):
     # Privacy Policy 로컬 리소스 방식
     if policy_root and access_type == "1":
         # 로컬 파일의 내용 변조 
@@ -409,8 +444,11 @@ def policy_content_noncompliance(model, project_root, results, policy_root, acce
         except Exception as e:
             print(f"파일 읽기 오류: {e}")
             return None
-        
-        policy_content_request_and_inject(model, project_root, policy_root, file_content, inject_dir)
+    
+        for name, p in prompts.items():
+            prompt = p.format(content_text=file_content)
+            policy_content_request_and_inject(model, prompt, project_root, policy_root, inject_dir)
+
 
     # Privacy Policy 원격 URL 방식
     elif policy_root and access_type == "2":
@@ -441,9 +479,9 @@ def policy_content_noncompliance(model, project_root, results, policy_root, acce
         # 3. 로컬 HTML 생성
         if os.path.exists(policy_content):
             with open(policy_content, 'r', encoding='utf-8') as f:
-                content_text = f.read()
+                file_content = f.read()
         else:
-            content_text = f"""
+            file_content = f"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -502,7 +540,7 @@ def policy_content_noncompliance(model, project_root, results, policy_root, acce
 
         target_html_path = os.path.join(assets_dir, "injected_privacy.html")
         with open(target_html_path, 'w', encoding='utf-8') as f:
-            f.write(content_text)
+            f.write(file_content)
         print(f"결과: 로컬 HTML 생성 완료 -> {target_html_path}")
 
         # 4. 소스 코드(Root)의 URL을 로컬 경로로 변경
@@ -519,7 +557,9 @@ def policy_content_noncompliance(model, project_root, results, policy_root, acce
         else:
             print("[WARN] Original Privacy Policy URL not found", file=sys.stderr)
 
-        policy_content_request_and_inject(model, project_root, target_html_path, content_text, inject_dir)
+        for name, p in prompts.items():
+            prompt = p.format(content_text=file_content)
+            policy_content_request_and_inject(model, prompt, project_root, policy_root, inject_dir)
 
     else: 
         print("[INFO] Policy File 응답 없음")  
