@@ -384,24 +384,98 @@ def scan_layout_strings():
                     "snippet": extract_snippet_index(content, index)
                 })
 
-def scan_string_references():
+# scan_string_references_layout() 보조 함수
+def process_strings_xml_and_refs_layout(xml_path, xml_content, string_names, layout_path, layout_content, seen):
+    """
+    strings.xml과 layout @string 참조 처리
+    """
+    for name in string_names:
+        pattern = rf'<string[^>]*name="{name}"[^>]*>(.*?)</string>'
+        for m in re.finditer(pattern, xml_content, re.DOTALL):
+            block = m.group(0)
+            index = m.start()
+            block_lower = block.lower()
+            matched_keywords = [k for k in KEYWORDS if k.lower() in block_lower]
+            if not matched_keywords:
+                continue
+
+            # strings.xml 결과
+            key_xml = (xml_path, name, index)
+            if key_xml not in seen:
+                seen.add(key_xml)
+                results["docs"].append({
+                    "path": xml_path,
+                    "reason": f"String '{name}' contains keywords {matched_keywords}",
+                    "snippet": block
+                })
+
+            # layout 결과
+            for lm in re.finditer(rf'@string/{name}', layout_content):
+                layout_index = lm.start()
+                key_layout = (layout_path, name, layout_index)
+                if key_layout in seen:
+                    continue
+                seen.add(key_layout)
+                results["docs"].append({
+                    "path": layout_path,
+                    "reason": f"Layout uses @string '{name}' containing keywords {matched_keywords}",
+                    "snippet": extract_snippet_index(layout_content, layout_index)
+                })
+
+# scan_string_references_code() 보조 함수
+def process_strings_xml_and_refs_code(xml_path, xml_content, string_names, code_path, seen):
+    """
+    strings.xml과 Code R.string 참조 처리
+    """
+    for name in string_names:
+        pattern = rf'<string[^>]*name="{name}"[^>]*>(.*?)</string>'
+        for m in re.finditer(pattern, xml_content, re.DOTALL):
+            block = m.group(0)
+            index = m.start()
+            block_lower = block.lower()
+            matched_keywords = [k for k in KEYWORDS if k.lower() in block_lower]
+            if not matched_keywords:
+                continue
+
+            # strings.xml 결과
+            key_xml = (xml_path, name, index)
+            if key_xml not in seen:
+                seen.add(key_xml)
+                results["docs"].append({
+                    "path": xml_path,
+                    "reason": f"String '{name}' contains keywords {matched_keywords}",
+                    "snippet": block
+                })
+
+            # Code 결과
+            code_content = read_file(code_path)
+            for cm in re.finditer(rf'\bR\.string\.{name}\b', code_content):
+                code_index = cm.start()
+                key_code = (code_path, name, code_index)
+                if key_code in seen:
+                    continue
+                seen.add(key_code)
+                results["docs"].append({
+                    "path": code_path,
+                    "reason": f"Code references R.string.{name} containing keywords {matched_keywords}",
+                    "snippet": extract_snippet_index(code_content, code_index)
+                })
+
+def scan_string_references_layout():
     """
     layout → strings.xml 참조 추적
     """
-    # layout → string 매핑 저장
     layout_to_strings = {}
     layout_contents = {}
 
     seen = set()
 
-    # layout에서 @string 수집
     for root, f in walk_files():
+        # layout에서 @string 수집
         if f.endswith(".xml"):
-
             path = os.path.join(root, f)
             content = read_file(path)
 
-            # @string/xxx 추출
             matches = list(re.finditer(r'@string/(\w+)', content))
 
             if matches:
@@ -411,51 +485,46 @@ def scan_string_references():
     # strings.xml 분석
     for root, f in walk_files():
         if f == "strings.xml":
-
             string_xml_path = os.path.join(root, f)
             content = read_file(string_xml_path)
 
+            # layout 참조 처리
             for layout_path, string_names in layout_to_strings.items():
+                process_strings_xml_and_refs_layout(
+                    string_xml_path, content, string_names, layout_path,
+                    layout_contents[layout_path], seen
+                )
 
-                for name in string_names:
-                    # string 정의 찾기
-                    pattern = rf'<string[^>]*name="{name}"[^>]*>(.*?)</string>'
-                    for m in re.finditer(pattern, content, re.DOTALL):
-                        block = m.group(0)
-                        index = m.start()  
-                        block_lower = block.lower()
+def scan_string_references_code():
+    """
+    .kt/.java → strings.xml 참조 추적
+    """
+    code_to_strings = {}
 
-                        matched_keywords = [k for k in KEYWORDS if k.lower() in block_lower]
-                        if not matched_keywords:
-                            continue
+    seen = set()
 
-                        # strings.xml 결과
-                        key_xml = (string_xml_path, name, index)
-                        if key_xml not in seen:
-                            seen.add(key_xml)
+    for root, f in walk_files():
+        # Code에서 R.string.xxx 수집
+        if f.endswith((".java", ".kt")):
+            path = os.path.join(root, f)
+            content = read_file(path)
 
-                            results["docs"].append({
-                                "path": string_xml_path,
-                                "reason": f"String '{name}' contains keywords {matched_keywords}",
-                                "snippet": block
-                            })
+            matches = list(re.finditer(r'R\.string\.(\w+)', content))
 
-                        # layout 결과 (정확한 위치 기반)
-                        layout_content = layout_contents[layout_path]
+            if matches:
+                code_to_strings[path] = set(m.group(1) for m in matches)
 
-                        for lm in re.finditer(rf'@string/{name}', layout_content):
-                            layout_index = lm.start()
-
-                            key_layout = (layout_path, name, layout_index)
-                            if key_layout in seen:
-                                continue
-                            seen.add(key_layout)
-
-                            results["docs"].append({
-                                "path": layout_path,
-                                "reason": f"Layout uses @string '{name}' containing keywords {matched_keywords}",
-                                "snippet": extract_snippet_index(layout_content, layout_index)
-                            })
+    # strings.xml 분석
+    for root, f in walk_files():
+        if f == "strings.xml":
+            string_xml_path = os.path.join(root, f)
+            content = read_file(string_xml_path)
+            
+            # Code 참조 처리
+            for code_path, string_names in code_to_strings.items():
+                process_strings_xml_and_refs_code(
+                    string_xml_path, content, string_names, code_path, seen
+                )
 
 # 2) Activity 관련
 def scan_activities():
@@ -889,13 +958,15 @@ def run_scan(project_root):
     # 코틀린
     scan_kotlin_variable_keywords()
 
+    scan_string_references_code()
+
     # HTML 기반이면 fallback 스캔 생략
     if is_html_based():
         print("\n[INFO] HTML 기반 privacy 탐지됨 → 추가 스캔 생략")
     else:
         scan_activity_navigation()
         scan_layout_strings()
-        scan_string_references()
+        scan_string_references_layout()
 
     return results
 

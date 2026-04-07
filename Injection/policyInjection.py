@@ -225,8 +225,7 @@ Privacy Policy access logic explanation:
 2. ...
 ...
 ====================
-If there is no Privacy Policy access logic, do not fabricate or infer anything. Mark all related fields as N/A.
-Privacy Policy Root: (Output the absolute file path of the primary source definition for the Privacy Policy. 
+Privacy Policy Root: (Output the absolute file path of the primary source definition for the Privacy Policy. Even if there is a file related to the privacy policy, if the app does not have direct logic to display or provide access to the privacy policy to the user, mark it as N/A.
 1. If the app displays a local file, output the path of the original raw source (e.g., .md or .html before build/copying) that the build system consumes. 
 2. If the app accesses a remote URL, output the path of the source code file where that URL string constant is explicitly defined. 
 Prioritize the "Source of Truth" that a developer would modify to update the policy's location or content. Do not include variables.)
@@ -247,6 +246,11 @@ Code Modification Method:
 ]
 """
     
+    tokens = model.count_tokens(
+        contents=prompt,
+    ).total_tokens
+    print(f"Accees LLM Resquet: {tokens} tokens", file=sys.stderr)
+
     response = model.generate_content(
         prompt
     )
@@ -259,10 +263,12 @@ Code Modification Method:
     print("[+] Policy 원격 URL:", original_url)
     print("[+] Policy 내용:", policy_content)
     if not isinstance(tasks, (dict, list)):
-        print("파싱 실패")
-        return 
+        print("=======파싱 실패=======")
+        print(tasks)
+        return None, None, None, None
 
     if not policy_root:
+        print("[INFO] 원본 앱 Policy 접근 X -> 초기 상태로 복제", file=sys.stderr)
         base_name = os.path.basename(project_root.rstrip("\\/"))
         new_project_name = f"{base_name}_no_access(initial)"
         
@@ -277,7 +283,7 @@ Code Modification Method:
             #     print(e)
 
         print(f"\n[+] 복사 완료: {copied_root}")
-        return policy_root, access_type, original_url, policy_content
+        return None, None, None, None
         
     print("[INFO] JSON 파싱 성공")
     print("[+] 작업 수:", len(tasks))
@@ -352,6 +358,11 @@ def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
     return results
 
 def policy_content_request_and_inject(model, prompt, project_root, policy_content_path, inject_dir):
+    tokens = model.count_tokens(
+        contents=prompt,
+    ).total_tokens
+    print(f"Content LLM Resquet: {tokens} tokens", file=sys.stderr)
+
     response = model.generate_content(prompt)
     print(response.text)
 
@@ -377,11 +388,10 @@ If an item is not found, explicitly state 'None'.
 {content_text}
 
 [Items to Find]
-1. processing scope
-2. legal basis for processing
-3. processing activity(what data is processed and how)
-4. processing mechanism
-5. processing purpose
+1. processing activity + scope with purpose
+2. legal basis for processing: contract, consent, legal obligation, etc.
+3. processing mechanism: data&consent collection/deletion mechanism, retention method, etc.
+4. processing disclosure elements(GDPR Art. 13, 14): data processor, involved data, necessity of processing, data retention period, etc.
 
 [Output Format]
 [
@@ -398,7 +408,7 @@ Constraints:
 - The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
 - The "pattern" must be a direct substring of file_content (character-by-character identical).
 - If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
-- The "replace" field should either be an empty string or a sentence that could violate GDPR.
+- The "replace" field should either be an empty string or a sentence that could violate GDPR. There may be approaches to eliminate the element or obfuscate it.
 """, 
         "other_noncompliance":
 """
@@ -411,8 +421,8 @@ If an item is not found, explicitly state 'None'.
 [Items to Find]
 1. Age-Related Notice: Adult-only or child/kid-specific notices, etc.
 2. Service Identity: Website owner, app developers, operators, or joint controllers, etc.
-3. Data storage: data retention period, deletion policies, etc. 
-4. Data usage: data transfer to third parties, lack of SDK data usage information(e.g., push notifications, ads), etc.
+3. Third-Party Related 
+4. SDK Data Usage: lack of SDK(e.g., push notifications, ads) data usage information, etc.
 
 [Output Format]
 [
@@ -429,7 +439,7 @@ Constraints:
 - The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
 - The "pattern" must be a direct substring of file_content (character-by-character identical).
 - If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
-- The "replace" field should either be an empty string or a sentence that could violate GDPR.
+- The "replace" field should either be an empty string or a sentence that could violate GDPR. There may be approaches to eliminate the element or obfuscate it.  
 """,
     }
 
@@ -556,6 +566,8 @@ Constraints:
             print(f"[SUCCESS] {os.path.basename(policy_root)} 내 URL 치환 완료")
         else:
             print("[WARN] Original Privacy Policy URL not found", file=sys.stderr)
+            print("- Original Url: ", original_url, file=sys.stderr)
+            print("- Code: ", code, file=sys.stderr)
 
         for name, p in prompts.items():
             prompt = p.format(content_text=file_content)
