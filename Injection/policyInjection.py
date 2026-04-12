@@ -1,8 +1,15 @@
+import atexit
 import json
 import os
 import re
 import shutil
 import sys
+import markdown
+import threading
+import functools
+from http.server import SimpleHTTPRequestHandler
+from socketserver import ThreadingMixIn
+from http.server import HTTPServer
 
 
 EXCLUDE_DIRS = {
@@ -14,6 +21,78 @@ EXCLUDE_FILES = {
 }
 
 
+# ==============================
+# HTTP 서버
+# ==============================
+class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
+    daemon_threads = True  # 메인 프로세스 종료 시 스레드도 같이 종료
+
+class PolicyHTTPServer:
+    """
+    안드로이드 에뮬레이터(AVD)에서 접근 가능한 로컬 HTTP 서버
+    AVD는 호스트 머신을 10.0.2.2 로 인식한다
+    """
+    ANDROID_HOST_IP = "10.0.2.2"
+
+    def __init__(self, port: int = 8765, serve_dir: str = None):
+        self.port = port
+        self.serve_dir = serve_dir or os.path.join(os.getcwd(), "policy_http_serve")
+        os.makedirs(self.serve_dir, exist_ok=True)
+        self._server: HTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+
+    # 서버 생명주기 
+    def start(self):
+        handler = functools.partial(SimpleHTTPRequestHandler, directory=self.serve_dir)
+        self._server = ThreadingHTTPServer(("0.0.0.0", self.port), handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        print(
+            f"[HTTP Server] 시작됨 → http://0.0.0.0:{self.port}  "
+            f"(serve_dir: {self.serve_dir})",
+            file=sys.stderr,
+        )
+
+    def stop(self):
+        if self._server:
+            self._server.shutdown()
+            print("[HTTP Server] 종료됨", file=sys.stderr)
+
+    def __enter__(self):
+        self.start()
+        return self
+
+    def __exit__(self, *_):
+        self.stop()
+
+
+    # 파일 등록
+    def register_file(
+        self,
+        app_name: str, 
+        task_id: str,
+        html_content: str,
+        filename: str = "injected_privacy.html",
+    ) -> str:
+        """
+        serve_dir/{app_name}/{task_id}/{filename} 에 html_content 를 저장하고
+        에뮬레이터에서 접근 가능한 URL 반환한다
+        """
+        task_dir = os.path.join(self.serve_dir, app_name, task_id)
+        os.makedirs(task_dir, exist_ok=True)
+        file_path = os.path.join(task_dir, filename)
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(html_content)
+
+        url = f"http://{self.ANDROID_HOST_IP}:{self.port}/{app_name}/{task_id}/{filename}"
+        print(f"[HTTP Server] 등록 완료 → {url}", file=sys.stderr)
+        return url
+
+
+# ==============================
+# 유틸
+# ==============================
 def should_exclude(path):
     parts = path.split(os.sep)
     for p in parts:
@@ -52,7 +131,38 @@ def safe_copy_project(src_root, dst_root):
     return errors
 
 
-    
+def resolve_path(file_path, project_root):
+    project_root_abs = os.path.normpath(os.path.abspath(project_root))
+    file_path_norm = os.path.normpath(file_path)
+
+    # 윈도우 대비(윈도우는 경로가 알파벳으로 시작)
+    if os.name == "nt" and file_path_norm.startswith("\\"):
+        file_path_norm = file_path_norm.lstrip("\\/")
+
+    # 절대 경로
+    if os.path.isabs(file_path_norm):
+        file_path_abs = os.path.normpath(os.path.abspath(file_path_norm))
+
+        try:
+            if os.path.commonpath([file_path_abs, project_root_abs]) == project_root_abs:
+                relative_path = os.path.relpath(file_path_abs, project_root_abs)
+                absolute_path = file_path_abs
+            else:
+                relative_path = file_path_norm.lstrip(os.sep)
+                absolute_path = os.path.join(project_root_abs, relative_path)
+
+        except ValueError:
+            print(f"[FAIL] 경로 비교 실패: project_root - {project_root_abs}")
+            print(f"[FAIL] 경로 비교 실패: file path - {file_path_abs}")
+            return None, None
+    # 상대 경로
+    else:
+        relative_path = file_path_norm
+        absolute_path = os.path.join(project_root_abs, relative_path)
+
+    return absolute_path, relative_path
+
+
 def parse_response(project_root, response):
     # 1. Privacy Policy Access Root 경로 추출
     root_pattern = r"Privacy Policy Root:(?:(?!Type:)[\s\S])*?([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
@@ -116,8 +226,21 @@ def parse_response(project_root, response):
     # JSON 파싱
     try:
         data = json.loads(json_str)
-    except json.JSONDecodeError:
-        data = "파싱 오류"
+    except json.JSONDecodeError as e:
+        data = None
+        print("에러 메시지: ", e.msg, file=sys.stderr)
+        print("라인: ", e.lineno, file=sys.stderr)
+        print("컬럼: ", e.colno, file=sys.stderr)
+        print("에러 위치: ", e.pos, file=sys.stderr)
+
+        start = max(e.pos - 40, 0)
+        end = min(e.pos + 40, len(json_str))
+        snippet = json_str[start:end]
+
+        print("\n문제 구간:", file=sys.stderr)
+        print(snippet, file=sys.stderr)
+        pointer = " " * (e.pos - start) + "^"
+        print(pointer, file=sys.stderr)
 
     return policy_root, access_type, original_url, policy_content, data
 
@@ -135,6 +258,9 @@ def smart_replace(content, pattern, replace):
         return content
 
 
+# ==============================
+# 접근 경로 Non-Compliance Example 생성
+# ==============================
 def policy_access_injection(project_root, tasks, inject_dir):
     base_name = os.path.basename(project_root.rstrip("\\/"))
 
@@ -152,15 +278,20 @@ def policy_access_injection(project_root, tasks, inject_dir):
             print("[FAIL] 파일 또는 패턴 없음 → 스킵")
             continue
 
-        original_full_path = os.path.join(project_root, file_path)
+        abs_path, file_path = resolve_path(file_path, project_root)
+        '''
+        print(f"[INFO] processing task {i}...", file=sys.stderr)
+        print(f"absolute: {abs_path}", file=sys.stderr)
+        print(f"relative: {file_path}", file=sys.stderr)
+        '''
 
-        if not os.path.exists(original_full_path):
-            print(f"[FAIL] 원본 파일 없음: {original_full_path}")
+        if not os.path.exists(abs_path):
+            print(f"[FAIL] 원본 파일 없음: {abs_path}")
             continue
 
         try:
             # 먼저 원본에서 확인
-            with open(original_full_path, "r", encoding="utf-8") as f:
+            with open(abs_path, "r", encoding="utf-8") as f:
                 content = f.read()
 
             new_content = smart_replace(content, pattern, replace)
@@ -251,10 +382,28 @@ Code Modification Method:
     ).total_tokens
     print(f"Accees LLM Resquet: {tokens} tokens", file=sys.stderr)
 
-    response = model.generate_content(
-        prompt
-    )
-    print(response.text)
+    attempt = 0
+    response = None
+
+    while attempt < 2:
+        attempt += 1
+        print(f"[시도 {attempt}]", file=sys.stderr)
+
+        try:
+            response = model.generate_content(
+                prompt,
+                request_options={"retry": None}  
+            )
+            break
+
+        except Exception as e:
+            print(f"에러 발생: {e}", file=sys.stderr)
+    
+    if response:
+        print(response.text)
+    else:
+        print("[FAIL] LLM 요청 시도 실패", file=sys.stderr)
+        return None, None, None, None
     
     policy_root, access_type, original_url, policy_content, tasks = parse_response(project_root, response.text)
 
@@ -263,8 +412,9 @@ Code Modification Method:
     print("[+] Policy 원격 URL:", original_url)
     print("[+] Policy 내용:", policy_content)
     if not isinstance(tasks, (dict, list)):
-        print("=======파싱 실패=======")
-        print(tasks)
+        print("=======JSON 파싱 실패=======")
+        print("[FAIL] LLM 출력 형식 오류로 인한 재시도 필요", file=sys.stderr)
+        #print(tasks)
         return None, None, None, None
 
     if not policy_root:
@@ -297,7 +447,18 @@ Code Modification Method:
     return policy_root, access_type, original_url, policy_content
 
 
-def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
+# ==============================
+# 정책 내용 Non-Compliance Example 생성
+# ==============================
+def policy_content_injection(
+    project_root: str,
+    tasks: list,
+    target_file_path: str,
+    inject_dir: str,
+    http_server: PolicyHTTPServer | None = None,
+    policy_root_abs: str | None = None,
+    original_url: str | None = None,
+):
     # 파일 존재 여부 확인
     if not os.path.isabs(target_file_path):
         # 상대 경로로 들어왔을 경우를 대비해 절대 경로로 변환
@@ -313,21 +474,24 @@ def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
     
     # 두 경로 사이의 상대 경로 계산
     file_name = os.path.relpath(target_file_path, project_root)
+    policy_root_rel = (
+        os.path.relpath(policy_root_abs, project_root) if policy_root_abs else None
+    )
 
     with open(target_file_path, "r", encoding="utf-8") as f:
         content = f.read()
 
     for i, task in enumerate(tasks, start=1):
+        #print(f"[INFO] enumerate: {i}", file=sys.stderr)
         if str(task.get("find")).lower() != "true":
             continue
 
         id = task.get("id")
         pattern = task.get("pattern")
         replace = task.get("replace")
-
-        escaped_pattern = re.escape(pattern)
-        regex_pattern = escaped_pattern.replace(r"\ ", r"\s+")
         
+        regex_pattern = r"\s+".join(map(re.escape, pattern.split()))
+
         if re.search(regex_pattern, content):
             new_content = re.sub(regex_pattern, replace, content)
             
@@ -344,27 +508,81 @@ def policy_content_injection(project_root, tasks, target_file_path, inject_dir):
 
             print(f"\n[+] 복사 완료: {copied_root}")
 
-            # 수정된 파일을 복사본 내의 '상대적 위치'에 저장
-            output_file_path = os.path.join(copied_root, file_name)
-            
-            with open(output_file_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
-                
-            print(f"[SUCCESS] {id}: {output_file_path}")
+            if http_server and policy_root_rel and original_url:
+                _inject_cleartext_traffic(copied_root)
+
+                # HTTP 서버 배포 방식
+                served_url = http_server.register_file(base_name, id, new_content)
+
+                # 복사본의 policy_root 파일에서 original_url → served_url 교체
+                copied_policy_root = os.path.join(copied_root, policy_root_rel)
+                if os.path.exists(copied_policy_root):
+                    with open(copied_policy_root, "r", encoding="utf-8") as f:
+                        code = f.read()
+
+                    if original_url in code:
+                        modified_code = code.replace(original_url, served_url)
+                        with open(copied_policy_root, "w", encoding="utf-8") as f:
+                            f.write(modified_code)
+                        print(f"[SUCCESS] URL 치환 완료 ({served_url}): {copied_policy_root}")
+                    else:
+                        print(
+                            f"[WARN] original_url 을 찾을 수 없음: {copied_policy_root}\n"
+                            f"       찾던 URL: {original_url}"
+                        )
+                else:
+                    print(f"[WARN] 복사본에 policy_root 파일이 없음: {copied_policy_root}")
+
+            else:
+                # 로컬 파일 방식 (기존 동작)
+                output_file_path = os.path.join(copied_root, file_name)
+                with open(output_file_path, "w", encoding="utf-8") as f:
+                    f.write(new_content)
+                print(f"[SUCCESS] {id}: {output_file_path}")
+
             results.append(copied_root)
         else:
             print(f"[FAIL] {id}: pattern에 맞는 내용을 찾지 못했습니다")
 
     return results
 
-def policy_content_request_and_inject(model, prompt, project_root, policy_content_path, inject_dir):
+def policy_content_request_and_inject(
+    model,
+    prompt: str,
+    project_root: str,
+    policy_content_path: str,
+    inject_dir: str,
+    http_server: PolicyHTTPServer | None = None,
+    policy_root_abs: str | None = None,
+    original_url: str | None = None,
+):
     tokens = model.count_tokens(
         contents=prompt,
     ).total_tokens
     print(f"Content LLM Resquet: {tokens} tokens", file=sys.stderr)
 
-    response = model.generate_content(prompt)
-    print(response.text)
+    attempt = 0
+    response = None
+
+    while attempt < 2:
+        attempt += 1
+        print(f"[시도 {attempt}]", file=sys.stderr)
+
+        try:
+            response = model.generate_content(
+                prompt,
+                request_options={"retry": None}  
+            )
+            break
+
+        except Exception as e:
+            print(f"에러 발생: {e}", file=sys.stderr)
+    
+    if response:
+        print(response.text)
+    else:
+        print("[FAIL] LLM 요청 시도 실패", file=sys.stderr)
+        return None, None, None, None
 
     _, _, _, _, tasks = parse_response(project_root, response.text)
 
@@ -372,7 +590,15 @@ def policy_content_request_and_inject(model, prompt, project_root, policy_conten
     print("[+] 작업 수:", len(tasks))
     #print(tasks) 
     
-    paths = policy_content_injection(project_root, tasks, policy_content_path, inject_dir)
+    paths = policy_content_injection(
+        project_root,
+        tasks,
+        policy_content_path,
+        inject_dir,
+        http_server=http_server,
+        policy_root_abs=policy_root_abs,
+        original_url=original_url,
+    )
     print("\n[+] 생성된 프로젝트들:")
     for p in paths:
         print(p)
@@ -404,6 +630,7 @@ If an item is not found, explicitly state 'None'.
   }},
 ]
 Constraints:
+- The 'id' must be restricted to a format that is valid for use as a folder name.
 - The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
 - The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
 - The "pattern" must be a direct substring of file_content (character-by-character identical).
@@ -435,6 +662,7 @@ If an item is not found, explicitly state 'None'.
   }},
 ]
 Constraints:
+- The 'id' must be restricted to a format that is valid for use as a folder name.
 - The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
 - The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
 - The "pattern" must be a direct substring of file_content (character-by-character identical).
@@ -480,18 +708,78 @@ Constraints:
             assets_dir = os.path.join(project_root, "app", "src", "main", "assets")
 
         # 2. 결정된 경로에 폴더가 없으면 생성
-        if not os.path.exists(assets_dir):
-            os.makedirs(assets_dir, exist_ok=True)
-            print(f"새로운 Assets 폴더 생성됨: {assets_dir}")
-        else:
-            print(f"기존 Assets 폴더 사용: {assets_dir}")
+        os.makedirs(assets_dir, exist_ok=True)
+        print(f"Assets 폴더: {assets_dir}")
+
+        file_content = _build_base_html(policy_content)
             
-        # 3. 로컬 HTML 생성
-        if os.path.exists(policy_content):
-            with open(policy_content, 'r', encoding='utf-8') as f:
-                file_content = f.read()
-        else:
-            file_content = f"""
+        # 3. LLM 분석용 기준 파일을 assets 에 저장
+        base_html_path = os.path.join(assets_dir, "injected_privacy.html")
+        with open(base_html_path, "w", encoding="utf-8") as f:
+            f.write(file_content)
+        print(f"기준 HTML 저장 완료 → {base_html_path}")
+
+        # 4. HTTP 서버 기동 후 각 task 별 변조본 배포
+        serve_dir = os.path.join(inject_dir, "http_serve")
+        http_server = PolicyHTTPServer(port=8765, serve_dir=serve_dir)
+        http_server.start()
+        atexit.register(http_server.stop)   # 프로세스 종료 시 정리
+
+        for name, p in prompts.items():
+            prompt = p.format(content_text=file_content)
+            policy_content_request_and_inject(
+                model,
+                prompt,
+                project_root,
+                base_html_path,
+                inject_dir,
+                http_server=http_server,
+                policy_root_abs=policy_root,
+                original_url=original_url,
+            )
+
+        print(
+            f"\n[HTTP Server] 에뮬레이터 접근 대기 중 (http://10.0.2.2:8765)\n"
+            f"종료하려면 Enter 를 누르세요...",
+            file=sys.stderr,
+        )
+        input()          # 사용자가 확인할 때까지 프로세스 유지
+        http_server.stop()
+
+    else:
+        print("[INFO] Policy File 응답 없음")
+        # LLM 요청 2번 보내는 방식?  
+
+    return
+
+# ==============================
+# 보조 함수
+# ==============================
+def _build_base_html(policy_content: str) -> str:
+    """policy_content 경로의 파일을 읽어 HTML 문자열을 반환한다."""
+    print(f"[INFO] Policy Content File: {policy_content}", file=sys.stderr)
+    
+    if os.path.exists(policy_content):
+        ext = os.path.splitext(policy_content)[1].lower()
+        with open(policy_content, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        html_body = markdown.markdown(content) if ext == ".md" else content
+
+        return f"""<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>Document</title>
+</head>
+<body>
+{html_body}
+</body>
+</html>
+"""
+
+    # policy_content 파일이 없는 경우 → GDPR 준수 템플릿 생성
+    return f"""
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -548,33 +836,42 @@ Constraints:
 </html>
 """
 
-        target_html_path = os.path.join(assets_dir, "injected_privacy.html")
-        with open(target_html_path, 'w', encoding='utf-8') as f:
-            f.write(file_content)
-        print(f"결과: 로컬 HTML 생성 완료 -> {target_html_path}")
+def _inject_cleartext_traffic(copied_root: str):
+    """
+    복사본의 AndroidManifest.xml 에 android:usesCleartextTraffic="true" 추가한다.
+    Android 9 (API 28) 이상부터 HTTP 기본 차단을 피하기 위함이다.
+    """
+    manifest_path = None
+    for root, dirs, files in os.walk(copied_root):
+        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
+        if "AndroidManifest.xml" in files:
+            manifest_path = os.path.join(root, "AndroidManifest.xml")
+            break
 
-        # 4. 소스 코드(Root)의 URL을 로컬 경로로 변경
-        with open(policy_root, 'r', encoding='utf-8') as f:
-            code = f.read()
-        
-        new_url = "file:///android_asset/injected_privacy.html"
-        
-        if original_url in code:
-            modified_code = code.replace(original_url, new_url)
-            with open(policy_root, 'w', encoding='utf-8') as f:
-                f.write(modified_code)
-            print(f"[SUCCESS] {os.path.basename(policy_root)} 내 URL 치환 완료")
-        else:
-            print("[WARN] Original Privacy Policy URL not found", file=sys.stderr)
-            print("- Original Url: ", original_url, file=sys.stderr)
-            print("- Code: ", code, file=sys.stderr)
+    if not manifest_path:
+        print("[WARN] AndroidManifest.xml 을 찾을 수 없습니다.")
+        return
 
-        for name, p in prompts.items():
-            prompt = p.format(content_text=file_content)
-            policy_content_request_and_inject(model, prompt, project_root, policy_root, inject_dir)
+    with open(manifest_path, "r", encoding="utf-8") as f:
+        content = f.read()
 
-    else: 
-        print("[INFO] Policy File 응답 없음")  
-        # LLM 요청 2번 보내는 방식?  
+    if 'usesCleartextTraffic' in content:
+        print("[INFO] usesCleartextTraffic 이미 존재 → 스킵")
+        return
 
-    return
+    # <application 태그에 속성 삽입
+    new_content = re.sub(
+        r'(<application\b)',
+        r'\1\n        android:usesCleartextTraffic="true"',
+        content,
+        count=1,
+    )
+
+    if new_content == content:
+        print("[WARN] <application 태그를 찾지 못해 cleartext 삽입 실패")
+        return
+
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        f.write(new_content)
+
+    print(f"[SUCCESS] usesCleartextTraffic 추가 완료 → {manifest_path}")

@@ -126,10 +126,23 @@ def is_excluded_line(content, index):
 # ==============================
 # 코드 / 문자열 파싱 유틸
 # ==============================
+def extract_class_name(content):
+    # Java / Kotlin class
+    m = re.search(r'\bclass\s+(\w+)', content)
+    if m:
+        return m.group(1)
+
+    # Kotlin object 
+    m = re.search(r'\bobject\s+(\w+)', content)
+    if m:
+        return m.group(1)
+
+    return "Unknown"
+
 
 def build_global_var_map():
     """
-    전역 변수 수집 (모든 파일)
+    문자열 변수 수집
     """
     var_map = {}
 
@@ -140,11 +153,20 @@ def build_global_var_map():
         path = os.path.join(root, f)
         content = read_file(path)
 
+        class_name = extract_class_name(content)
+
         for m in re.finditer(
-            r'(?:public\s+static\s+final\s+)?String\s+(\w+)\s*=\s*["\'](.*?)["\']',
+            r'\bString\s+(\w+)\s*=\s*["\'](.*?)["\']',
             content
         ):
-            var_map[m.group(1)] = m.group(2)
+            var_name = m.group(1)
+            value = m.group(2)
+
+            key = f"{class_name}.{var_name}"
+            var_map[key] = {
+                "value": value,
+                "path": path
+            }
 
     return var_map
 
@@ -755,18 +777,23 @@ def scan_file_loading():
 
             for a in args_list:
                 value_to_check = None
+                value_source = None
 
                 # 1. 문자열 직접 전달
                 # ex) loadUrl("privacy.html")
                 str_match = re.match(r'["\'](.*?)["\']', a)
                 if str_match:
+                    value_path = path
                     value_to_check = str_match.group(1)
+                    value_source = a
 
                 # 2. 단순 변수
                 # ex) String PRIVACY_URI = "privacy.html";
                 #     loadUrl(PRIVACY_URI);
                 elif a in var_map:
-                    value_to_check = var_map[a]
+                    value_path = var_map[a]["path"]
+                    value_to_check = var_map[a]["value"]
+                    value_source = a
 
                 # 3. 클래스 변수
                 # ex) public static final String PRIVACY_URI = "privacy.html";
@@ -776,7 +803,9 @@ def scan_file_loading():
                     if member_match:
                         var_name = member_match.group(2)
                         if var_name in var_map:
-                            value_to_check = var_map[var_name]
+                            value_path = var_map[var_name]["path"]
+                            value_to_check = var_map[var_name]["value"]
+                            value_source = a
 
                 # 4. Uri.parse(...)
                 # ex) Helper.view(ctx, Uri.parse(Const.PRIVACY_URI), false)
@@ -788,11 +817,15 @@ def scan_file_loading():
                     # ex) Uri.parse("privacy.html")
                     str_match = re.match(r'["\'](.*?)["\']', inner)
                     if str_match:
+                        value_path = path
                         value_to_check = str_match.group(1)
+                        value_source = inner
 
                     # ex) Uri.parse(PRIVACY_URI)
                     elif inner in var_map:
-                        value_to_check = var_map[inner]
+                        value_path = var_map[inner]["path"]
+                        value_to_check = var_map[inner]["value"]
+                        value_source = inner
 
                     # ex) Uri.parse(Const.PRIVACY_URI)
                     else:
@@ -800,13 +833,15 @@ def scan_file_loading():
                         if member_match:
                             var_name = member_match.group(2)
                             if var_name in var_map:
-                                value_to_check = var_map[var_name]
+                                value_path = var_map[var_name]["path"]
+                                value_to_check = var_map[var_name]["value"]
+                                value_source = inner
 
                 if value_to_check:
-                    values_to_check.append(value_to_check)
+                    values_to_check.append((value_path, value_source, value_to_check))
 
             # 최종 필터
-            for v in values_to_check:
+            for path, src, v in values_to_check:
                 v_lower = v.lower()
 
                 if "privacy" in v_lower and (
@@ -814,7 +849,7 @@ def scan_file_loading():
                 ):
                     results["file_loads"].append({
                         "path": path,
-                        "reason": f"{func} -> {v}",
+                        "reason": f"{func} -> {path} - {src} ({v})",
                         "snippet": extract_snippet_index(content, m.start())
                     })
 
