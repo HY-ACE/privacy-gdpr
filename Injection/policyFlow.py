@@ -904,7 +904,6 @@ def scan_gradle():
         for i, line in enumerate(lines):
             line_lower = line.lower()
             if "buildconfigfield" in line_lower and ("privacy" in line_lower or "policy" in line_lower):
-                print(line)
                 index = sum(len(l) for l in lines[:i])  
                 snippet = extract_snippet_index(content, index, context_lines=2)
                 '''

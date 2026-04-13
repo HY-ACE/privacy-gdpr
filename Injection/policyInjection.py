@@ -105,9 +105,12 @@ def safe_copy_project(src_root, dst_root):
     errors = []
 
     for root, dirs, files in os.walk(src_root):
-        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
-
         rel_path = os.path.relpath(root, src_root)
+
+        # 최상위 디렉토리에서만 EXCLUDE_DIRS 적용
+        if rel_path == '.':
+            dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
+
         dst_dir = os.path.join(dst_root, rel_path)
 
         try:
