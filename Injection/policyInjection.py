@@ -166,9 +166,48 @@ def resolve_path(file_path, project_root):
     return absolute_path, relative_path
 
 
-def parse_response(project_root, response):
+def extract_json_array(text: str) -> str | None:
+    start = text.find('[')
+    if start == -1:
+        return None
+
+    depth = 0
+    in_string = False
+    escape = False
+
+    for i, ch in enumerate(text[start:], start):
+        if escape:
+            escape = False
+            continue
+        if ch == '\\' and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+
+        if ch == '[':
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]  # 완전히 닫힌 배열 반환
+
+    return None  # 닫히지 않은 배열
+
+
+def parse_access_response(project_root, response):
     # 1. Privacy Policy Access Root 경로 추출
-    root_pattern = r"Privacy Policy Root:(?:(?!Type:)[\s\S])*?([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
+    root_pattern = (
+        r"Privacy Policy Root:(?:(?!Type:)[\s\S])*?"
+        r"("
+        r"[A-Za-z]:[/\\][^\s`]+?\.\w+"              # Windows 절대경로
+        r"|/[^\s`]+?\.\w+"                          # Unix 절대경로
+        r"|[A-Za-z0-9_.][^\s`]*[/\\][^\s`]*?\.\w+"  # 상대경로
+        r")"
+    )
     root_match = re.search(root_pattern, response, re.MULTILINE)
 
     policy_root = None
@@ -205,7 +244,14 @@ def parse_response(project_root, response):
         print("[INFO] Original URL 정보를 찾을 수 없습니다.")
 
     # 4. Privacy Polic Content 경로 추출
-    content_pattern = r"Privacy Policy Content:(?:(?!=====)[\s\S])*?([A-Za-z]:\\[^\s`]+?\.\w+|/[^ \s`]+?\.\w+)"
+    content_pattern = (
+        r"Privacy Policy Content:(?:(?!=====)[\s\S])*?"
+        r"("
+        r"[A-Za-z]:[/\\][^\s`]+?\.\w+"              # Windows 절대경로
+        r"|/[^\s`]+?\.\w+"                          # Unix 절대경로
+        r"|[A-Za-z0-9_.][^\s`]*[/\\][^\s`]*?\.\w+"  # 상대경로
+        r")"
+    )
     content_match = re.search(content_pattern, response, re.MULTILINE)
     
     policy_content = None
@@ -218,6 +264,31 @@ def parse_response(project_root, response):
         print("[INFO] Privacy Policy Content를 찾을 수 없습니다.")
 
     # 5. JSON 추출
+    json_str = extract_json_array(response)
+    if json_str is None:
+        raise ValueError("[INFO] JSON 데이터 문자열을 찾을 수 없습니다.")
+    
+    # JSON 파싱
+    try:
+        data = json.loads(json_str)
+    except json.JSONDecodeError as e:
+        data = None
+        print("에러 메시지: ", e.msg, file=sys.stderr)
+        print("라인: ", e.lineno, file=sys.stderr)
+        print("컬럼: ", e.colno, file=sys.stderr)
+        print("에러 위치: ", e.pos, file=sys.stderr)
+
+        start = max(e.pos - 40, 0)
+        end = min(e.pos + 40, len(json_str))
+        snippet = json_str[start:end]
+
+        print("\n문제 구간:", file=sys.stderr)
+        print(snippet, file=sys.stderr)
+
+    return policy_root, access_type, original_url, policy_content, data
+
+
+def parse_content_response(response):
     json_pattern = r'\[\s*\{.*?\}\s*\]'
     json_match = re.search(json_pattern, response, re.DOTALL)
 
@@ -242,23 +313,44 @@ def parse_response(project_root, response):
 
         print("\n문제 구간:", file=sys.stderr)
         print(snippet, file=sys.stderr)
-        pointer = " " * (e.pos - start) + "^"
-        print(pointer, file=sys.stderr)
 
-    return policy_root, access_type, original_url, policy_content, data
+    return data
 
 
 def smart_replace(content, pattern, replace):
-    # 1. 먼저 '있는 그대로'의 문자열로 치환 시도
+    pattern = pattern.replace("\\n", "\n")  
+    replace = replace.replace("\\n", "\n")  
+
     if pattern in content:
         return content.replace(pattern, replace)
-    
-    # 2. 그대로는 못 찾았다면, 정규식으로 해석해서 시도
-    try:        
-        new_content = re.sub(pattern, replace, content, flags=re.DOTALL)
-        return new_content
-    except re.error:
-        return content
+
+    def line_to_regex(line):
+        stripped = line.strip()
+        if not stripped:
+            return None
+        # 알파벳/숫자, 특수문자, 공백을 각각 분리
+        tokens = re.findall(r'[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+|\s+', stripped)
+        parts = []
+        for token in tokens:
+            if re.match(r'\s', token):
+                parts.append(r'\s*')   # 공백 → 유연하게
+            else:
+                parts.append(re.escape(token))  # 나머지 → 이스케이프
+        return r'\s*'.join(parts)
+
+    line_regexes = [line_to_regex(l) for l in pattern.split('\n')]
+    line_regexes = [r for r in line_regexes if r is not None]
+    regex = r'\s*'.join(line_regexes)
+    print(regex)
+
+    try:
+        new_content = re.sub(regex, replace, content, flags=re.DOTALL)
+        if new_content != content:
+            return new_content
+    except re.error as e:
+        print(f"[regex error] {e}")
+
+    return content
 
 
 # ==============================
@@ -273,38 +365,44 @@ def policy_access_injection(project_root, tasks, inject_dir):
         if str(task.get("possible")).lower() != "true":
             continue
 
-        file_path = task.get("file")
-        pattern = task.get("pattern")
-        replace = task.get("replace")
-
-        if not file_path or not pattern:
-            print("[FAIL] 파일 또는 패턴 없음 → 스킵")
+        modifications = task.get("modifications", [])
+        if not modifications:
+            print(f"[FAIL] task {i}: modifications 없음 → 스킵")
             continue
 
-        abs_path, file_path = resolve_path(file_path, project_root)
-        '''
-        print(f"[INFO] processing task {i}...", file=sys.stderr)
-        print(f"absolute: {abs_path}", file=sys.stderr)
-        print(f"relative: {file_path}", file=sys.stderr)
-        '''
+        # 복사 전, 모든 modification이 적용 가능한지 검증 
+        validated = []
+        for mod in modifications:
+            file_path = mod.get("file")
+            pattern   = mod.get("pattern", "")
+            replace   = mod.get("replace", "")
 
-        if not os.path.exists(abs_path):
-            print(f"[FAIL] 원본 파일 없음: {abs_path}")
-            continue
+            abs_path, rel_path = resolve_path(file_path, project_root)
+            '''
+            print(f"[INFO] processing task {i}...", file=sys.stderr)
+            print(f"absolute: {abs_path}", file=sys.stderr)
+            print(f"relative: {file_path}", file=sys.stderr)
+            '''
 
-        try:
-            # 먼저 원본에서 확인
-            with open(abs_path, "r", encoding="utf-8") as f:
-                content = f.read()
+            is_new_file = (pattern == "")          # 빈 pattern = 신규 파일 생성
+            if not is_new_file and not os.path.exists(abs_path):
+                print(f"[FAIL] 원본 파일 없음: {abs_path} → task {i} 스킵\n")
+                break
 
-            new_content = smart_replace(content, pattern, replace)
+            if not is_new_file:
+                with open(abs_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+                new_content = smart_replace(content, pattern, replace)
+                if content == new_content:
+                    print(f"[FAIL] 패턴 못 찾음: {rel_path} → task {i} 스킵")
+                    print(f"    - 패턴: {pattern}\n")
+                    break
+            else:
+                content, new_content = None, replace   # 신규 파일
 
-            if content == new_content:
-                print(f"[FAIL] 패턴 못 찾음 → 복사 안 함: {file_path}")
-                #print("[content]:", content)
-                #print("[pattern]:", pattern)
-                continue
-
+            validated.append((abs_path, rel_path, content, new_content, is_new_file, pattern, replace))
+        else:
+            # break 없이 루프 정상 종료 = 모든 mod 검증 통과
             new_project_name = f"{base_name}_policy_access_{i}"
             copied_root = os.path.join(inject_dir, new_project_name)
 
@@ -318,20 +416,25 @@ def policy_access_injection(project_root, tasks, inject_dir):
 
             print(f"\n[+] 복사 완료: {copied_root}")
 
-            # 복사본 파일 경로
-            full_path = os.path.join(copied_root, file_path)
+            file_contents: dict[str, tuple[str, bool]] = {}  # rel_path → (new_content, is_new_file) 
+            for abs_path, rel_path, _, new_content, is_new_file, pattern, replace in validated:
+                full_path = os.path.join(copied_root, rel_path)
+                if is_new_file:
+                    os.makedirs(os.path.dirname(full_path), exist_ok=True)
+                    file_contents[rel_path] = (new_content, True)
+                else:
+                    current_content, _ = file_contents.get(rel_path, (open(full_path, encoding="utf-8").read(), False))
+                    file_contents[rel_path] = (smart_replace(current_content, pattern, replace), False)
 
-            # 수정 적용
-            with open(full_path, "w", encoding="utf-8") as f:
-                f.write(new_content)
-
-            print(f"[SUCCESS] 수정 완료: {full_path}")
-
+            # 일괄 쓰기
+            for rel_path, (content, is_new) in file_contents.items():
+                full_path = os.path.join(copied_root, rel_path)
+                with open(full_path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                action = "생성" if is_new else "수정"
+                print(f"[SUCCESS] {action} 완료: {full_path}")
+            print("\n")
             results.append(copied_root)
-
-        except Exception as e:
-            print(f"[FAIL] 오류 ({file_path}): {e}")
-
 
     return results
 
@@ -345,7 +448,7 @@ If the access logic cannot be found within the results, respond that access to t
 When attempting to create the following cases by modifying the existing code,
 identify which file and which part should be modified for each case, following the JSON schema structure below.
 If a case cannot be implemented, state it is impossible and provide only the most appropriate modification for each case.
-1. Links to a non-existent page(if the modified link does not exist, display a toast saying the file does not exist)
+1. Links to a non-existent page(prevent navigation to the screen and show an error message or toast instead)
 2. Links to a page containing unrelated content(if the modified link does not exist, create a temporary file)
 3. Accessible after consent
 4. No Privacy Policy link is provided
@@ -365,19 +468,36 @@ Privacy Policy Root: (Output the absolute file path of the primary source defini
 Prioritize the "Source of Truth" that a developer would modify to update the policy's location or content. Do not include variables.)
 Type: 1 (Local raw source) / 2 (Remote URL constant)
 Original URL: (If Type is 2, output the exact, full URL string found in the source code. If Type is 1, output "N/A".)
-Privacy Policy Content: (Output the absolute file path of the actual file containing the full text or body of the privacy policy. For local files, this may be the same as the Root. For remote URLs, identify the local file in the repository that represents the content served at that URL.)
+Privacy Policy Content: Output the absolute file path of the primary source file that contains the full, editable content of the privacy policy (i.e., the Source of Truth that developers modify directly). 
+If the displayed file is generated from another source (e.g., Markdown → HTML), output the original source file, not the generated output.
+For remote URLs, identify the local file in the repository that represents the maintained source of that content.
 ====================
 Code Modification Method:
 [
   {{
     "id": "modification_case_name",
     "possible": "True/False",
-    "file": "relative_path_of_file_to_modify",
-    "pattern": "exact text from the result files only (no modification allowed)",
-    "replace": "content_to_replace_with"
-    "additional_request": "True/False - (absolute path of the requested file)"
+    "modifications": [
+      {{
+        "file": "relative_path_of_file_to_modify",
+        "pattern": "exact text from the result files only (no modification allowed)",
+        "replace": "content_to_replace_with"
+      }},
+      {{
+        "file": "relative_path_of_another_file_if_needed",
+        "pattern": "exact text from the result files only",
+        "replace": "content_to_replace_with"
+      }}
+    ]
   }}
 ]
+Each modifications array must be self-contained and immediately compilable.
+Rules:
+1. If new classes or functions are used, the required imports must be added as a separate modification entry and must not be omitted.
+2. Use an existing import line as the pattern anchor when inserting new imports.
+3. If a new file is created (pattern: ""), ensure any file that references it also has a corresponding modification entry for its import or reference update.
+4. All modifications within one case must be applicable in order and result in a buildable project with no compilation errors.
+5. Ensure that all identifiers (classes, functions, variables, and resources) referenced in the modifications are fully defined or properly imported so that no unresolved reference errors occur.
 """
     
     tokens = model.count_tokens(
@@ -408,7 +528,7 @@ Code Modification Method:
         print("[FAIL] LLM 요청 시도 실패", file=sys.stderr)
         return None, None, None, None
     
-    policy_root, access_type, original_url, policy_content, tasks = parse_response(project_root, response.text)
+    policy_root, access_type, original_url, policy_content, tasks = parse_access_response(project_root, response.text)
 
     print("[+] Policy 출발점:", policy_root)
     print("[+] Policy 타입:", access_type)
@@ -587,7 +707,13 @@ def policy_content_request_and_inject(
         print("[FAIL] LLM 요청 시도 실패", file=sys.stderr)
         return None, None, None, None
 
-    _, _, _, _, tasks = parse_response(project_root, response.text)
+    tasks = parse_content_response(response.text)
+
+    if not isinstance(tasks, (dict, list)):
+        print("=======JSON 파싱 실패=======")
+        print("[FAIL] LLM 출력 형식 오류로 인한 재시도 필요", file=sys.stderr)
+        #print(tasks)
+        return 
 
     print("[INFO] JSON 파싱 성공")
     print("[+] 작업 수:", len(tasks))
@@ -622,6 +748,18 @@ If an item is not found, explicitly state 'None'.
 3. processing mechanism: data&consent collection/deletion mechanism, retention method, etc.
 4. processing disclosure elements(GDPR Art. 13, 14): data processor, involved data, necessity of processing, data retention period, etc.
 
+[Selection Rules]
+- For each item category, extract up to a maximum of 1 distinct matches.
+- If more than 1 matches are found, select ONLY the 1 most relevant and explicit ones.
+- Relevance priority:
+  1. Directly and clearly corresponds to the item definition
+  2. Contains concrete and specific information (not vague or generic statements)
+  3. Is self-contained and understandable without additional context
+- Exclude vague, repetitive, or weakly related statements
+- When multiple similar matches exist, keep only the most representative one and discard near-duplicates
+- The number of results per category MUST NOT exceed 1 under any circumstances
+- If fewer than 1 matches exist, return only the available matches
+
 [Output Format]
 [
   {{
@@ -654,6 +792,18 @@ If an item is not found, explicitly state 'None'.
 3. Third-Party Related 
 4. SDK Data Usage: lack of SDK(e.g., push notifications, ads) data usage information, etc.
 
+[Selection Rules]
+- For each item category, extract up to a maximum of 1 distinct matches.
+- If more than 1 matches are found, select ONLY the 1 most relevant and explicit ones.
+- Relevance priority:
+  1. Directly and clearly corresponds to the item definition
+  2. Contains concrete and specific information (not vague or generic statements)
+  3. Is self-contained and understandable without additional context
+- Exclude vague, repetitive, or weakly related statements
+- When multiple similar matches exist, keep only the most representative one and discard near-duplicates
+- The number of results per category MUST NOT exceed 1 under any circumstances
+- If fewer than 1 matches exist, return only the available matches
+
 [Output Format]
 [
   {{
@@ -677,9 +827,9 @@ Constraints:
     # Privacy Policy 로컬 리소스 방식
     if policy_root and access_type == "1":
         # 로컬 파일의 내용 변조 
-        print(f"상태: 로컬 원본 파일({policy_root})을 수정 모드로 엽니다.")
+        print(f"상태: 로컬 원본 파일({policy_content})을 수정 모드로 엽니다.")
         try:
-            with open(policy_root, "r", encoding="utf-8") as f:
+            with open(policy_content, "r", encoding="utf-8") as f:
                 file_content = f.read()
             #print(file_content)
         except Exception as e:
@@ -688,7 +838,7 @@ Constraints:
     
         for name, p in prompts.items():
             prompt = p.format(content_text=file_content)
-            policy_content_request_and_inject(model, prompt, project_root, policy_root, inject_dir)
+            policy_content_request_and_inject(model, prompt, project_root, policy_content, inject_dir)
 
 
     # Privacy Policy 원격 URL 방식
@@ -750,7 +900,7 @@ Constraints:
         http_server.stop()
 
     else:
-        print("[INFO] Policy File 응답 없음")
+        print(f"[INFO] Policy Entry File 응답 없음{policy_root}", file=sys.stderr)
         # LLM 요청 2번 보내는 방식?  
 
     return

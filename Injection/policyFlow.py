@@ -1010,8 +1010,6 @@ def run_scan(project_root):
 # ==============================
 
 def print_results(results, project_root):
-    print(f"\n=== Privacy Policy Detection Result ({project_root}) ===\n")
-
     seen = set()
     unique_results = []
 
@@ -1021,6 +1019,8 @@ def print_results(results, project_root):
             if identifier not in seen:
                 seen.add(identifier)
                 unique_results.append((key, item))
+    '''
+    print(f"\n=== Privacy Policy Detection Result ({project_root}) ===\n")
 
     for key, item in unique_results:
         print(f" - {item['path']}")
@@ -1029,10 +1029,23 @@ def print_results(results, project_root):
         print("   → snippet: ")
         print(item['snippet'])
         print("\n")
-
-    print("\n=== Path-Based Deduplication Result ===\n")
+    '''
 
     unique_paths = set(item["path"] for _, item in unique_results)
+    '''
+    print("\n=== Path-Based Deduplication Result ===\n")
 
     for path in sorted(unique_paths):
         print(" -", path)
+    '''
+    
+    contents = []
+
+    for path in unique_paths:
+        with open(path, "r", encoding="utf-8") as f:
+            contents.append(f"\n===== FILE: {path} =====\n")
+            contents.append(f.read())
+
+    all_file_contents = "".join(contents)
+
+    return unique_results, all_file_contents

@@ -20,7 +20,8 @@ def main():
 
     # 1) 프로젝트 스캔
     results = run_scan(project_root)
-    #print_results(results, project_root)
+    unique_snippet, all_file_contents = print_results(results, project_root)
+    #print(all_file_contents)
 
     # 2) Policy - LLM 요청 
     load_dotenv("./.env")  
@@ -40,9 +41,13 @@ def main():
     sys.stdout = open(output_path, "w", encoding="utf-8")
 
     policy_root, access_type, original_url, policy_content = policy_access_noncompliance(                      # 접근 경로 관련
-        model, project_root, results, inject_dir
+        model, project_root, all_file_contents, inject_dir
     )    
     if not policy_root:
+        print("[INFO] Privacy Policy 접근 포인트 찾지 못함", file=sys.stderr)
+        return 
+    if not policy_content:
+        print("[INFO] Privacy Policy 원본 내용 파일 없음", file=sys.stderr)
         return 
     print("[INFO] Policy Content Injection 수행!", file=sys.stderr)
     policy_content_noncompliance(                                   # policy 내용 관련
