@@ -1043,8 +1043,14 @@ def print_results(results, project_root):
 
     for path in unique_paths:
         with open(path, "r", encoding="utf-8") as f:
-            contents.append(f"\n===== FILE: {path} =====\n")
-            contents.append(f.read())
+            lines = f.readlines()
+        width = len(str(len(lines)))
+        numbered = "".join(
+            f"{str(i).zfill(width)} | {line}"
+            for i, line in enumerate(lines, start=1)
+        )
+        contents.append(f"\n===== FILE: {path} =====\n")
+        contents.append(numbered)
 
     all_file_contents = "".join(contents)
 

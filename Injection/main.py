@@ -21,8 +21,11 @@ def main():
     # 1) 프로젝트 스캔
     results = run_scan(project_root)
     unique_snippet, all_file_contents = print_results(results, project_root)
-    #print(all_file_contents)
-
+    '''
+    with open("contents.txt", "w", encoding="utf-8") as f:
+        f.write(all_file_contents)
+    '''
+    
     # 2) Policy - LLM 요청 
     load_dotenv("./.env")  
     api_key = os.getenv("GOOGLE_API_KEY")
