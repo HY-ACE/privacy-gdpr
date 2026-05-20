@@ -1,15 +1,9 @@
-import atexit
 import json
 import os
 import re
 import shutil
 import sys
 import markdown
-import threading
-import functools
-from http.server import SimpleHTTPRequestHandler
-from socketserver import ThreadingMixIn
-from http.server import HTTPServer
 
 
 EXCLUDE_DIRS = {
@@ -19,75 +13,6 @@ EXCLUDE_DIRS = {
 EXCLUDE_FILES = {
     ".DS_Store"
 }
-
-
-# ==============================
-# HTTP 서버
-# ==============================
-class ThreadingHTTPServer(ThreadingMixIn, HTTPServer):
-    daemon_threads = True  # 메인 프로세스 종료 시 스레드도 같이 종료
-
-class PolicyHTTPServer:
-    """
-    안드로이드 에뮬레이터(AVD)에서 접근 가능한 로컬 HTTP 서버
-    AVD는 호스트 머신을 10.0.2.2 로 인식한다
-    """
-    ANDROID_HOST_IP = "10.0.2.2"
-
-    def __init__(self, port: int = 8765, serve_dir: str = None):
-        self.port = port
-        self.serve_dir = serve_dir or os.path.join(os.getcwd(), "policy_http_serve")
-        os.makedirs(self.serve_dir, exist_ok=True)
-        self._server: HTTPServer | None = None
-        self._thread: threading.Thread | None = None
-
-
-    # 서버 생명주기 
-    def start(self):
-        handler = functools.partial(SimpleHTTPRequestHandler, directory=self.serve_dir)
-        self._server = ThreadingHTTPServer(("0.0.0.0", self.port), handler)
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
-        self._thread.start()
-        print(
-            f"[HTTP Server] 시작됨 → http://0.0.0.0:{self.port}  "
-            f"(serve_dir: {self.serve_dir})",
-            file=sys.stderr,
-        )
-
-    def stop(self):
-        if self._server:
-            self._server.shutdown()
-            print("[HTTP Server] 종료됨", file=sys.stderr)
-
-    def __enter__(self):
-        self.start()
-        return self
-
-    def __exit__(self, *_):
-        self.stop()
-
-
-    # 파일 등록
-    def register_file(
-        self,
-        app_name: str, 
-        task_id: str,
-        html_content: str,
-        filename: str = "injected_privacy.html",
-    ) -> str:
-        """
-        serve_dir/{app_name}/{task_id}/{filename} 에 html_content 를 저장하고
-        에뮬레이터에서 접근 가능한 URL 반환한다
-        """
-        task_dir = os.path.join(self.serve_dir, app_name, task_id)
-        os.makedirs(task_dir, exist_ok=True)
-        file_path = os.path.join(task_dir, filename)
-        with open(file_path, "w", encoding="utf-8") as f:
-            f.write(html_content)
-
-        url = f"http://{self.ANDROID_HOST_IP}:{self.port}/{app_name}/{task_id}/{filename}"
-        print(f"[HTTP Server] 등록 완료 → {url}", file=sys.stderr)
-        return url
 
 
 # ==============================
@@ -632,9 +557,9 @@ def policy_content_injection(
     tasks: list,
     target_file_path: str,
     inject_dir: str,
-    http_server: PolicyHTTPServer | None = None,
     policy_root_abs: str | None = None,
     original_url: str | None = None,
+    replacement_url: str | None = None,
 ):
     # 파일 존재 여부 확인
     if not os.path.isabs(target_file_path):
@@ -654,6 +579,7 @@ def policy_content_injection(
     policy_root_rel = (
         os.path.relpath(policy_root_abs, project_root) if policy_root_abs else None
     )
+    assets_rel = os.path.relpath(os.path.dirname(target_file_path), project_root)
 
     with open(target_file_path, "r", encoding="utf-8") as f:
         content = f.read()
@@ -705,33 +631,57 @@ def policy_content_injection(
 
         print(f"\n[+] 복사 완료: {copied_root}")
 
-        if http_server and policy_root_rel and original_url:
-            _inject_cleartext_traffic(copied_root)
+        # 분기 1: 내장 HTTP 서버 방식 (access_type == "2")
+        if replacement_url and policy_root_rel and original_url:
+            # 1-1. 변조된 HTML을 복사본 assets에 저장
+            copied_assets_dir = os.path.join(copied_root, assets_rel)
+            os.makedirs(copied_assets_dir, exist_ok=True)
+            asset_html_path = os.path.join(copied_assets_dir, "injected_privacy.html")
+            with open(asset_html_path, "w", encoding="utf-8") as f:
+                f.write(new_content)
+            print(f"[OK] 변조 HTML 저장 완료 → {asset_html_path}")
 
-            # HTTP 서버 배포 방식
-            served_url = http_server.register_file(base_name, id, new_content)
+            # 1-2. copied_root 내 module_root 계산
+            if "src" in policy_root_rel:
+                module_rel = policy_root_rel.split("src")[0]
+                copied_module_root = os.path.join(copied_root, module_rel)
+            else:
+                copied_module_root = copied_root
 
-            # 복사본의 policy_root 파일에서 original_url → served_url 교체
             copied_policy_root = os.path.join(copied_root, policy_root_rel)
+
+            # 1-3. NanoHTTPD 의존성 주입
+            _inject_nanohttpd_dependency(copied_module_root)
+
+            # 1-4. network_security_config.xml 생성
+            _inject_network_security_config(copied_module_root)
+
+            # 1-5. PrivacyPolicyServer.java 생성
+            server_path  = _inject_server_class(copied_policy_root, copied_module_root)
+
+            # 1-6. ProGuard keep 규칙 주입 
+            package_name  = _extract_package_from_path(server_path) or "com.example.app"
+            _inject_proguard_rules(copied_module_root, package_name)
+
+            # 1-7. onCreate()에 서버 시작 코드 주입
+            _inject_server_start(copied_root, package_name)
+
+            # 1-8. PRIVACY_URI → replacement_url 교체
             if os.path.exists(copied_policy_root):
                 with open(copied_policy_root, "r", encoding="utf-8") as f:
                     code = f.read()
-
                 if original_url in code:
-                    modified_code = code.replace(original_url, served_url)
+                    modified_code = code.replace(original_url, replacement_url)
                     with open(copied_policy_root, "w", encoding="utf-8") as f:
                         f.write(modified_code)
-                    print(f"[SUCCESS] URL 치환 완료 ({served_url}): {copied_policy_root}")
+                    print(f"[SUCCESS] URL 치환 완료 ({replacement_url}): {copied_policy_root}")
                 else:
-                    print(
-                        f"[WARN] original_url 을 찾을 수 없음: {copied_policy_root}\n"
-                        f"       찾던 URL: {original_url}"
-                    )
+                    print(f"[WARN] original_url 을 찾을 수 없음: {copied_policy_root}")
             else:
                 print(f"[WARN] 복사본에 policy_root 파일이 없음: {copied_policy_root}")
 
+        # 분기 2: 로컬 파일 방식 (access_type == "1") 
         else:
-            # 로컬 파일 방식 (기존 동작)
             output_file_path = os.path.join(copied_root, file_name)
             with open(output_file_path, "w", encoding="utf-8") as f:
                 f.write(new_content)
@@ -747,9 +697,9 @@ def policy_content_request_and_inject(
     project_root: str,
     policy_content_path: str,
     inject_dir: str,
-    http_server: PolicyHTTPServer | None = None,
     policy_root_abs: str | None = None,
     original_url: str | None = None,
+    replacement_url: str | None = None,
 ):
     tokens = model.count_tokens(
         contents=prompt,
@@ -796,9 +746,9 @@ def policy_content_request_and_inject(
         tasks,
         policy_content_path,
         inject_dir,
-        http_server=http_server,
         policy_root_abs=policy_root_abs,
         original_url=original_url,
+        replacement_url=replacement_url,
     )
     print("\n[+] 생성된 프로젝트들:")
     for p in paths:
@@ -923,8 +873,8 @@ Constraints:
 
     # Privacy Policy 원격 URL 방식
     elif policy_content and access_type == "2":
-        # 원격 URL로 접근하는 앱을 로컬 환경으로 전환하여 Privacy Policy 내용 변조
-        print(f"상태: 원격 URL 방식을 로컬 파일 방식으로 변조합니다.")
+        # 원격 URL로 접근하는 앱을 앱 내부 http 링크로 전환하여 Privacy Policy 내용 변조
+        print(f"상태: 원격 URL 방식을 앱 내장 HTTP 서버 방식으로 변조합니다.")
                     
         # 1. policy_root 경로 기준으로 assets 경로 결정
         if "src" in policy_root:
@@ -952,11 +902,8 @@ Constraints:
             f.write(file_content)
         print(f"기준 HTML 저장 완료 → {base_html_path}")
 
-        # 4. HTTP 서버 기동 후 각 task 별 변조본 배포
-        serve_dir = os.path.join(inject_dir, "http_serve")
-        http_server = PolicyHTTPServer(port=8765, serve_dir=serve_dir)
-        http_server.start()
-        atexit.register(http_server.stop)   # 프로세스 종료 시 정리
+        # 4. 앱 내부 서버 URL 지정 및 Injection
+        local_http_url = "http://127.0.0.1:8765/injected_privacy.html"
 
         for name, p in prompts.items():
             prompt = p.format(content_text=file_content)
@@ -966,18 +913,15 @@ Constraints:
                 project_root,
                 base_html_path,
                 inject_dir,
-                http_server=http_server,
                 policy_root_abs=policy_root,
                 original_url=original_url,
+                replacement_url=local_http_url,
             )
 
         print(
-            f"\n[HTTP Server] 에뮬레이터 접근 대기 중 (http://10.0.2.2:8765)\n"
-            f"종료하려면 Enter 를 누르세요...",
+            f"\n[완료] APK 내장 HTTP 서버 방식 변조 완료.",
             file=sys.stderr,
         )
-        input()          # 사용자가 확인할 때까지 프로세스 유지
-        http_server.stop()
 
     else:
         print("[FAIL] Content Injection 실패 - Policy Content 혹은 Type 검토 필요")
@@ -1071,42 +1015,383 @@ def _build_base_html(policy_content: str) -> str:
 </html>
 """
 
-def _inject_cleartext_traffic(copied_root: str):
-    """
-    복사본의 AndroidManifest.xml 에 android:usesCleartextTraffic="true" 추가한다.
-    Android 9 (API 28) 이상부터 HTTP 기본 차단을 피하기 위함이다.
-    """
-    manifest_path = None
-    for root, dirs, files in os.walk(copied_root):
-        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
-        if "AndroidManifest.xml" in files:
-            manifest_path = os.path.join(root, "AndroidManifest.xml")
-            break
 
-    if not manifest_path:
-        print("[WARN] AndroidManifest.xml 을 찾을 수 없습니다.")
-        return
+def _find_launcher_activity(copied_root: str) -> str | None:
+    """AndroidManifest.xml에서 LAUNCHER 액티비티 클래스명 추출"""
+    manifest_path = os.path.join(copied_root, "src", "main", "AndroidManifest.xml")
+    if not os.path.exists(manifest_path):
+        return None
 
     with open(manifest_path, "r", encoding="utf-8") as f:
-        content = f.read()
+        manifest = f.read()
 
-    if 'usesCleartextTraffic' in content:
-        print("[INFO] usesCleartextTraffic 이미 존재 → 스킵")
+    # LAUNCHER intent-filter를 가진 activity의 android:name 추출
+    pattern = re.compile(
+        r'<activity[^>]*android:name="([^"]+)"[^>]*>.*?'
+        r'<action android:name="android.intent.action.MAIN"',
+        re.DOTALL
+    )
+    match = pattern.search(manifest)
+    if match:
+        full_name = match.group(1)  
+        return full_name.split(".")[-1]  
+    return None
+
+
+def _inject_nanohttpd_dependency(copied_module_root: str):
+    dep_groovy = "    implementation 'org.nanohttpd:nanohttpd:2.3.1'"
+    dep_kotlin  = '    implementation("org.nanohttpd:nanohttpd:2.3.1")'
+
+    for gradle_name, dep_line in [
+        ("build.gradle",     dep_groovy),
+        ("build.gradle.kts", dep_kotlin),
+    ]:
+        gradle_path = os.path.join(copied_module_root, gradle_name)
+        if not os.path.exists(gradle_path):
+            continue
+        with open(gradle_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        if "nanohttpd" in content:
+            print(f"[SKIP] NanoHTTPD 이미 존재: {gradle_path}")
+            return
+        if "dependencies {" in content:
+            content = content.replace(
+                "dependencies {",
+                f"dependencies {{\n{dep_line}"
+            )
+            with open(gradle_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            print(f"[OK] NanoHTTPD 의존성 주입 완료 → {gradle_path}")
+            return
+
+    print("[WARN] build.gradle 파일을 찾지 못했습니다.", file=sys.stderr)
+
+
+def _inject_network_security_config(copied_module_root: str):
+    res_xml_dir = os.path.join(copied_module_root, "src", "main", "res", "xml")
+    os.makedirs(res_xml_dir, exist_ok=True)
+    config_path = os.path.join(res_xml_dir, "network_security_config.xml")
+
+    config_xml = """\
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>
+"""
+    with open(config_path, "w", encoding="utf-8") as f:
+        f.write(config_xml)
+    print(f"[OK] network_security_config.xml 생성 완료 → {config_path}")
+
+    manifest_path = os.path.join(copied_module_root, "src", "main", "AndroidManifest.xml")
+    if os.path.exists(manifest_path):
+        with open(manifest_path, "r", encoding="utf-8") as f:
+            manifest = f.read()
+        if "networkSecurityConfig" not in manifest:
+            manifest = manifest.replace(
+                "<application",
+                '<application\n        android:networkSecurityConfig="@xml/network_security_config"',
+                1
+            )
+            with open(manifest_path, "w", encoding="utf-8") as f:
+                f.write(manifest)
+            print(f"[OK] networkSecurityConfig 주입 완료 → {manifest_path}")
+
+
+def _resolve_java_output_dir(copied_policy_root: str, copied_module_root: str) -> tuple[str, str]:
+    """
+    copied_policy_root가 res/ 하위처럼 Java를 놓을 수 없는 경로일 경우,
+    올바른 Java 소스 디렉토리와 패키지명을 반환
+
+    Returns:
+        (server_dir, package_name)
+    """
+    normalized = copied_policy_root.replace("\\", "/")
+
+    # res/ 하위인지 확인하여 정상적인 Java/Kotlin 소스 경로인 경우: 그대로 사용
+    is_resource_dir = "/res/" in normalized or normalized.endswith("/res")
+
+    if not is_resource_dir:
+        package_name = _extract_package_from_path(copied_policy_root) or "com.example.app"
+        return os.path.dirname(copied_policy_root), package_name
+
+    # res/ 하위인 경우: 올바른 소스 디렉토리 탐색 
+    print(f"[WARN] copied_policy_root가 res/ 하위입니다. Java 소스 디렉토리를 탐색합니다: {copied_policy_root}")
+
+    src_main = os.path.join(copied_module_root, "src", "main")
+    package_name = None
+    best_dir = None
+
+    # 1순위: 기존 .java/.kt 파일에서 패키지명과 디렉토리 추출
+    for base in ["java", "kotlin"]:
+        base_dir = os.path.join(src_main, base)
+        if not os.path.exists(base_dir):
+            continue
+        for root, dirs, files in os.walk(base_dir):
+            dirs[:] = [d for d in dirs if d not in ("build", ".gradle")]
+            for fname in files:
+                if not (fname.endswith(".java") or fname.endswith(".kt")):
+                    continue
+                fpath = os.path.join(root, fname)
+                pkg = _extract_package_from_path(fpath)
+                if pkg:
+                    package_name = pkg
+                    best_dir = root
+                    break
+            if package_name:
+                break
+        if package_name:
+            break
+
+    # 2순위: AndroidManifest.xml에서 패키지명 추출 후 경로 직접 구성
+    if not package_name:
+        manifest_path = os.path.join(src_main, "AndroidManifest.xml")
+        if os.path.exists(manifest_path):
+            with open(manifest_path, "r", encoding="utf-8") as f:
+                manifest = f.read()
+            match = re.search(r'package="([^"]+)"', manifest)
+            if match:
+                package_name = match.group(1)
+                # 패키지명 → 경로 변환 (org.foo.bar → org/foo/bar)
+                pkg_path = package_name.replace(".", os.sep)
+                best_dir = os.path.join(src_main, "java", pkg_path)
+                os.makedirs(best_dir, exist_ok=True)
+                print(f"[OK] Manifest에서 패키지명 추출, 디렉토리 생성: {best_dir}")
+
+    # 3순위: 폴백
+    if not package_name:
+        package_name = "com.example.app"
+        best_dir = os.path.join(src_main, "java")
+        os.makedirs(best_dir, exist_ok=True)
+        print(f"[WARN] 패키지명 추출 실패, 폴백 경로 사용: {best_dir}", file=sys.stderr)
+
+    return best_dir, package_name
+
+
+def _inject_server_class(copied_policy_root: str, copied_module_root: str):
+    # 경로 유효성 검사 및 올바른 출력 디렉토리 결정
+    server_dir, package_name = _resolve_java_output_dir(copied_policy_root, copied_module_root)
+
+    server_path = os.path.join(server_dir, "PrivacyPolicyServer.java")
+
+    if os.path.exists(server_path):
+        print(f"[SKIP] PrivacyPolicyServer.java 이미 존재: {server_path}")
         return
 
-    # <application 태그에 속성 삽입
-    new_content = re.sub(
-        r'(<application\b)',
-        r'\1\n        android:usesCleartextTraffic="true"',
-        content,
-        count=1,
+    server_code = f"""\
+package {package_name};
+
+import android.content.Context;
+import java.io.IOException;
+import java.io.InputStream;
+import fi.iki.elonen.NanoHTTPD;
+
+public class PrivacyPolicyServer extends NanoHTTPD {{
+
+    private static final int PORT = 8765;
+    private final Context context;
+
+    public PrivacyPolicyServer(Context context) {{
+        super(PORT);
+        this.context = context.getApplicationContext();
+    }}
+
+    @Override
+    public Response serve(IHTTPSession session) {{
+        try {{
+            InputStream is = context.getAssets().open("injected_privacy.html");
+            return newChunkedResponse(Response.Status.OK, "text/html; charset=utf-8", is);
+        }} catch (IOException e) {{
+            return newFixedLengthResponse(
+                Response.Status.NOT_FOUND, "text/plain", "Privacy policy not found"
+            );
+        }}
+    }}
+
+    public void startServer() {{
+        try {{
+            start(NanoHTTPD.SOCKET_READ_TIMEOUT, false);
+        }} catch (IOException e) {{
+            e.printStackTrace();
+        }}
+    }}
+
+    public void stopServer() {{
+        stop();
+    }}
+}}
+"""
+    with open(server_path, "w", encoding="utf-8") as f:
+        f.write(server_code)
+    print(f"[OK] PrivacyPolicyServer.java 생성 완료 → {server_path}")
+
+    return server_path
+
+def _inject_server_start(copied_root: str, package_name: str):
+    import_kt   = f"import {package_name}.PrivacyPolicyServer"
+    import_java = f"import {package_name}.PrivacyPolicyServer;"
+
+    start_code_kt = (
+        "\n        // [INJECTED] Start privacy policy local server\n"
+        "        PrivacyPolicyServer(this).startServer()\n"
+    )
+    start_code_java = (
+        "\n        // [INJECTED] Start privacy policy local server\n"
+        "        new PrivacyPolicyServer(this).startServer();\n"
     )
 
-    if new_content == content:
-        print("[WARN] <application 태그를 찾지 못해 cleartext 삽입 실패")
+    # super.onCreate(...)를 정규식으로 탐지
+    super_oncreate_pattern = re.compile(r"(super\.onCreate\([^)]*\);?)")
+
+    # Manifest에서 실제 런처 액티비티명 동적 추출
+    launcher_activity = _find_launcher_activity(copied_root) or "MainActivity"
+    print(f"[COPRIED+] {copied_root}")
+
+    for root, dirs, files in os.walk(copied_root):
+
+        # build/ 디렉토리 탐색 제외 (in-place 수정으로 os.walk에 반영됨)
+        dirs[:] = [d for d in dirs if d not in ("build", ".gradle", ".idea", "generated")]
+
+        for fname in files:
+            is_kotlin = fname.endswith(".kt")
+            is_java   = fname.endswith(".java")
+            if not (is_kotlin or is_java):
+                continue
+
+            fpath = os.path.join(root, fname)
+            print(f"[FPATH] {fpath}")
+            with open(fpath, "r", encoding="utf-8") as f:
+                src = f.read()
+
+            # Application 상속 탐지: Java/Kotlin 모두 커버
+            is_application = "extends Application" in src or ": Application()" in src
+            # 런처 액티비티 탐지: 동적으로 찾은 이름 사용
+            is_launcher    = launcher_activity in fname and "onCreate" in src
+            is_target      = is_application or is_launcher
+            print(f"[TARGET] application 상속 / 런처 액티비티 탐지 - {is_target}")
+            print(f"     - {fname}")
+
+            if not is_target:
+                continue
+
+            if "PrivacyPolicyServer" in src:
+                print(f"[SKIP] 서버 시작 코드 이미 존재: {fpath}")
+                return
+
+            # import 동적 주입
+            imp = import_kt if is_kotlin else import_java
+            if imp not in src:
+                last_import_pos = 0
+                for m in re.finditer(r"^import .+$", src, re.MULTILINE):
+                    last_import_pos = m.end()
+                if last_import_pos:
+                    src = src[:last_import_pos] + f"\n{imp}" + src[last_import_pos:]
+
+            # super.onCreate(...) 뒤에 서버 시작 코드 주입
+            match = super_oncreate_pattern.search(src)
+            if not match:
+                print(f"[WARN] super.onCreate()를 찾지 못했습니다: {fpath}", file=sys.stderr)
+                continue
+
+            start_code = start_code_kt if is_kotlin else start_code_java
+            patched = src[:match.end()] + start_code + src[match.end():]
+
+            with open(fpath, "w", encoding="utf-8") as f:
+                f.write(patched)
+            print(f"[OK] 서버 시작 코드 주입 완료 → {fpath}")
+            return
+
+    print("[WARN] Application/MainActivity에서 onCreate()를 찾지 못했습니다.", file=sys.stderr)
+
+def _extract_package_from_path(file_path: str, src_root: str = "src/main/java") -> str | None:
+    """
+    파일 경로에서 src/main/java 이후의 디렉토리 구조를 패키지명으로 변환
+    
+    예:
+    app/src/main/java/com/nutomic/sync/Foo.java → com.nutomic.sync
+    app/src/main/kotlin/org/cis_india/wsreader/Foo.kt → org.cis_india.wsreader
+    """
+    normalized = file_path.replace("\\", "/")
+    src_root_normalized = src_root.replace("\\", "/")
+
+    # src/main/java 또는 src/main/kotlin 기준으로 분리
+    for base in ["src/main/java", "src/main/kotlin"]:
+        if base in normalized:
+            after = normalized.split(base)[-1]  # /com/nutomic/sync/Foo.java
+            # 파일명 제거, 경로 구분자 → 점
+            pkg_path = after.rsplit("/", 1)[0]   # /com/nutomic/sync
+            pkg_path = pkg_path.strip("/")        # com/nutomic/sync
+            if pkg_path:
+                return pkg_path.replace("/", ".")  # com.nutomic.sync
+
+    return None
+
+def _inject_proguard_rules(copied_module_root: str, package_name: str):
+    """
+    proguard-rules.pro에 NanoHTTPD 및 주입 클래스 보존 규칙 추가 +
+    build.gradle에서 proguard-rules.pro 참조 여부 확인 및 주입
+    """
+    proguard_path = os.path.join(copied_module_root, "proguard-rules.pro")
+
+    rules = f"""
+# [INJECTED] NanoHTTPD keep rules
+-keep class fi.iki.elonen.** {{ *; }}
+-dontwarn fi.iki.elonen.**
+
+# [INJECTED] 주입된 서버 클래스 보존
+-keep class {package_name}.PrivacyPolicyServer {{ *; }}
+-keep class {package_name}.PrivacyPolicyServer$* {{ *; }}
+
+# [INJECTED] assets 로드 관련 문자열 보존
+-keepclassmembers class {package_name}.PrivacyPolicyServer {{
+    public *;
+}}
+"""
+
+    # 1. proguard-rules.pro 규칙 추가 
+    if os.path.exists(proguard_path):
+        with open(proguard_path, "r", encoding="utf-8") as f:
+            existing = f.read()
+        if "fi.iki.elonen" not in existing:
+            with open(proguard_path, "a", encoding="utf-8") as f:
+                f.write(rules)
+            print(f"[OK] ProGuard keep 규칙 추가 완료 → {proguard_path}")
+        else:
+            print(f"[SKIP] ProGuard 규칙 이미 존재: {proguard_path}")
+    else:
+        with open(proguard_path, "w", encoding="utf-8") as f:
+            f.write(rules)
+        print(f"[OK] proguard-rules.pro 생성 완료 → {proguard_path}")
+
+    # 2. build.gradle에서 proguard-rules.pro 참조 확인 및 주입
+    for gradle_name in ["build.gradle", "build.gradle.kts"]:
+        gradle_path = os.path.join(copied_module_root, gradle_name)
+        if not os.path.exists(gradle_path):
+            continue
+
+        with open(gradle_path, "r", encoding="utf-8") as f:
+            content = f.read()
+
+        if "proguard-rules.pro" in content:
+            print(f"[SKIP] proguard-rules.pro 이미 참조됨: {gradle_path}")
+            return
+
+        release_pattern = re.compile(r"(release\s*\{)", re.DOTALL)
+        if release_pattern.search(content):
+            proguard_line = (
+                "\n            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'),"
+                " 'proguard-rules.pro'"
+            )
+            patched = release_pattern.sub(
+                r"\1" + proguard_line,
+                content,
+                count=1
+            )
+            with open(gradle_path, "w", encoding="utf-8") as f:
+                f.write(patched)
+            print(f"[OK] proguardFiles 설정 추가 완료 → {gradle_path}")
         return
 
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        f.write(new_content)
-
-    print(f"[SUCCESS] usesCleartextTraffic 추가 완료 → {manifest_path}")
+    print("[WARN] build.gradle 파일을 찾지 못했습니다.", file=sys.stderr)
