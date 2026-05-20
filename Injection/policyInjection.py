@@ -5,6 +5,8 @@ import shutil
 import sys
 import markdown
 
+from lxml import etree
+
 
 EXCLUDE_DIRS = {
     "build", ".gradle", ".idea", ".cxx", "captures"
@@ -918,6 +920,13 @@ Constraints:
                 replacement_url=local_http_url,
             )
 
+        # 5. LLM 분석용 기준 파일 삭제
+        if os.path.exists(base_html_path):
+            os.remove(base_html_path)
+            print(f"[OK] 기준 HTML 삭제 완료 → {base_html_path}")
+        else:
+            print(f"[WARN] 삭제할 파일이 없습니다: {base_html_path}", file=sys.stderr)
+
         print(
             f"\n[완료] APK 내장 HTTP 서버 방식 변조 완료.",
             file=sys.stderr,
@@ -1072,19 +1081,52 @@ def _inject_network_security_config(copied_module_root: str):
     os.makedirs(res_xml_dir, exist_ok=True)
     config_path = os.path.join(res_xml_dir, "network_security_config.xml")
 
-    config_xml = """\
-<?xml version="1.0" encoding="utf-8"?>
-<network-security-config>
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">localhost</domain>
-    </domain-config>
-</network-security-config>
-"""
-    with open(config_path, "w", encoding="utf-8") as f:
-        f.write(config_xml)
-    print(f"[OK] network_security_config.xml 생성 완료 → {config_path}")
+    # 기존 파일 로드 or 새로 생성
+    if os.path.exists(config_path):
+        parser = etree.XMLParser(remove_blank_text=False)
+        tree = etree.parse(config_path, parser)
+        root = tree.getroot()
+    else:
+        root = etree.Element("network-security-config")
+        tree = etree.ElementTree(root)
 
+    # cleartextTrafficPermitted="true" 인 domain-config 찾기
+    domain_config = None
+    for dc in root.findall("domain-config"):
+        if dc.get("cleartextTrafficPermitted") == "true":
+            domain_config = dc
+            break
+
+    # 없으면 생성
+    if domain_config is None:
+        domain_config = etree.SubElement(
+            root,
+            "domain-config",
+            {"cleartextTrafficPermitted": "true"}
+        )
+
+    # 기존 domain 목록
+    existing = {
+        (d.text or "").strip()
+        for d in domain_config.findall("domain")
+    }
+
+    # localhost / 127.0.0.1 추가
+    for host in ["127.0.0.1", "localhost"]:
+        if host not in existing:
+            d = etree.SubElement(
+                domain_config,
+                "domain",
+                {"includeSubdomains": "false"}
+            )
+            d.text = host
+            d.tail = "\n\n        "
+
+    # 저장
+    tree.write(config_path, encoding="utf-8", xml_declaration=True, pretty_print=True)
+    print(f"[OK] network_security_config.xml 처리 완료 → {config_path}")
+
+    # AndroidManifest.xml 수정
     manifest_path = os.path.join(copied_module_root, "src", "main", "AndroidManifest.xml")
     if os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as f:
