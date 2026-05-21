@@ -427,21 +427,25 @@ The response output format must first explain the privacy policy access logic, a
 All quotation marks inside strings must be escaped with \".
 Do not use any Markdown syntax such as **bold**, headers, bullet points, or code blocks. 
 Privacy Policy access logic explanation:
+Prefer persistent user-accessible entry points (e.g., Settings, About, Legal, More screens) over transient onboarding, splash, or login flows when identifying impactful privacy policy access locations.
 1. ...
 2. ...
 ...
 ====================
-Privacy Policy Root: (Output the absolute file path of the primary source definition for the Privacy Policy. Even if there is a file related to the privacy policy, if the app does not have direct logic to display or provide access to the privacy policy to the user, mark it as N/A.
+Privacy Policy Root: Output the absolute file path of the primary source definition for the Privacy Policy. Even if there is a file related to the privacy policy, if the app does not have direct logic to display or provide access to the privacy policy to the user, mark it as N/A.
 1. If the app displays a local file, output the path of the original raw source (e.g., .md or .html before build/copying) that the build system consumes. 
 2. If the app accesses a remote URL, output the path of the source code file where that URL string constant is explicitly defined. 
 Prioritize the "Source of Truth" that a developer would modify to update the policy's location or content. Do not include variables.)
 Type: 1 (Local raw source) / 2 (Remote URL constant)
 Original URL: (If Type is 2, output the exact, full URL string found in the source code. If Type is 1, output "N/A".)
-Privacy Policy Content: Output the absolute file path of the primary source file that contains the full, editable content of the privacy policy (i.e., the Source of Truth that developers modify directly).
-If the displayed file is generated from another source (e.g., Markdown → HTML), output the original source file, not the generated output.
-For remote URLs, identify the local file in the repository that represents the maintained source of that content.
-If the privacy policy is referenced or embedded via string resources (e.g., strings.xml), output the resource file where the string is defined.
+Privacy Policy Content: Output the absolute file path of the primary source file that contains the actual editable text/content of the privacy policy itself (the Source of Truth directly maintained by developers).
+Do NOT output files that only reference, configure, link to, or redirect to the privacy policy (e.g., config files containing privacyPolicyUrl).
+If the displayed file is generated from another source (e.g., Markdown → HTML), output the original source file instead of the generated output.
+For remote URLs, identify the local repository file that contains the maintained privacy policy text corresponding to that URL.
+If no such source file exists, output any repository file that directly contains substantial privacy policy text/content.
+If the privacy policy is embedded via resources (e.g., strings.xml), output the resource file where the actual text is defined.
 ====================
+When selecting modification targets, prioritize the most persistent and user-accessible privacy policy entry points over temporary onboarding or login-only flows whenever possible.
 Code Modification Method:
 [
   {{
@@ -479,6 +483,8 @@ Rules:
 10. Patterns must be exact contiguous text snippets that uniquely identify the modification location. If a new file is created, all related imports, registrations, routes, manifests, and DI references must be included in the same modifications array.
 11. The line_number field must specify the 1-indexed line number in the source file where the pattern begins. This is mandatory when the same pattern may appear in multiple locations.
 12. When modifying or removing Kotlin code that contains lambdas, composable blocks, callbacks, or nested structures, replace the entire syntactic unit in a single modification entry. Never modify partial structural fragments such as }}, {{, trailing commas, braces, parentheses, or list separators independently. All delimiters and surrounding list/lambda syntax must remain balanced and immediately compilable after each modification.
+13. When introducing references inside a function body, ensure all referenced identifiers are resolvable within the function scope through local declaration, parameter passing, property access, or valid capture from the enclosing scope. Never reference identifiers that exist only in sibling or caller scopes.
+14. Do not assume Kotlin functions or receiver-style calls are automatically available. Verify whether extension functions, top-level functions, or properties (e.g., launch, rememberSaveable, collectAsState) require imports and add them explicitly.
 """
     
     tokens = model.count_tokens(
@@ -1063,10 +1069,30 @@ def _inject_nanohttpd_dependency(copied_module_root: str):
         if "nanohttpd" in content:
             print(f"[SKIP] NanoHTTPD 이미 존재: {gradle_path}")
             return
+        
+        # KMP 구조 감지: androidMain.dependencies 블록에만 주입
+        if "androidMain.dependencies" in content:
+            target = "androidMain.dependencies {"
+            if target in content:
+                content = content.replace(
+                    target,
+                    f"{target}\n{dep_line}",
+                    1  # count=1: 첫 번째 한 곳만 치환
+                )
+                with open(gradle_path, "w", encoding="utf-8") as f:
+                    f.write(content)
+                print(f"[OK] NanoHTTPD 의존성 주입 완료 (KMP androidMain) → {gradle_path}")
+                return
+            else:
+                print(f"[WARN] androidMain.dependencies 블록을 찾지 못했습니다: {gradle_path}", file=sys.stderr)
+                return
+
+        # 일반 Android: 최상위 dependencies { 블록에만 1회 주입
         if "dependencies {" in content:
             content = content.replace(
                 "dependencies {",
-                f"dependencies {{\n{dep_line}"
+                f"dependencies {{\n{dep_line}",
+                1  # count=1: 첫 번째 한 곳만 치환
             )
             with open(gradle_path, "w", encoding="utf-8") as f:
                 f.write(content)
@@ -1212,17 +1238,86 @@ def _resolve_java_output_dir(copied_policy_root: str, copied_module_root: str) -
     return best_dir, package_name
 
 
-def _inject_server_class(copied_policy_root: str, copied_module_root: str):
-    # 경로 유효성 검사 및 올바른 출력 디렉토리 결정
-    server_dir, package_name = _resolve_java_output_dir(copied_policy_root, copied_module_root)
+def _detect_project_type(copied_module_root: str) -> str:
+    """
+    프로젝트 타입 감지
+    Returns: "kmp" | "kotlin" | "java"
+    """
+    src_main = os.path.join(copied_module_root, "src")
 
-    server_path = os.path.join(server_dir, "PrivacyPolicyServer.java")
+    # KMP 감지: androidMain 또는 commonMain 디렉토리 존재 여부
+    for dirpath, dirnames, _ in os.walk(src_main):
+        for d in dirnames:
+            if d in ("androidMain", "commonMain", "iosMain"):
+                return "kmp"
+        break  # 한 단계만 확인
 
-    if os.path.exists(server_path):
-        print(f"[SKIP] PrivacyPolicyServer.java 이미 존재: {server_path}")
-        return
+    # 일반 Android: kotlin/ 디렉토리 존재 여부
+    kotlin_dir = os.path.join(copied_module_root, "src", "main", "kotlin")
+    java_dir   = os.path.join(copied_module_root, "src", "main", "java")
 
-    server_code = f"""\
+    if os.path.exists(kotlin_dir):
+        # kotlin/ 안에 .kt 파일이 실제로 있는지 확인
+        for _, _, files in os.walk(kotlin_dir):
+            if any(f.endswith(".kt") for f in files):
+                return "kotlin"
+
+    if os.path.exists(java_dir):
+        # java/ 안에 .java 파일이 있으면 java, .kt만 있으면 kotlin
+        for _, _, files in os.walk(java_dir):
+            if any(f.endswith(".java") for f in files):
+                return "java"
+            if any(f.endswith(".kt") for f in files):
+                return "kotlin"
+
+    return "kotlin"  # 판단 불가 시 Kotlin 기본값
+
+
+def _build_server_code_kt(package_name: str) -> str:
+    return f"""\
+package {package_name}
+
+import android.content.Context
+import fi.iki.elonen.NanoHTTPD
+import java.io.IOException
+import java.io.InputStream
+
+class PrivacyPolicyServer(context: Context) : NanoHTTPD(PORT) {{
+
+    private val context: Context = context.applicationContext
+
+    override fun serve(session: IHTTPSession): Response {{
+        return try {{
+            val inputStream: InputStream = context.assets.open("injected_privacy.html")
+            newChunkedResponse(Response.Status.OK, "text/html; charset=utf-8", inputStream)
+        }} catch (e: IOException) {{
+            newFixedLengthResponse(
+                Response.Status.NOT_FOUND, "text/plain", "Privacy policy not found"
+            )
+        }}
+    }}
+
+    fun startServer() {{
+        try {{
+            start(SOCKET_READ_TIMEOUT, false)
+        }} catch (e: IOException) {{
+            e.printStackTrace()
+        }}
+    }}
+
+    fun stopServer() {{
+        stop()
+    }}
+
+    companion object {{
+        private const val PORT = 8765
+    }}
+}}
+"""
+
+
+def _build_server_code_java(package_name: str) -> str:
+    return f"""\
 package {package_name};
 
 import android.content.Context;
@@ -1265,9 +1360,42 @@ public class PrivacyPolicyServer extends NanoHTTPD {{
     }}
 }}
 """
+
+def _inject_server_class(copied_policy_root: str, copied_module_root: str) -> str:
+    # 경로 유효성 검사 및 올바른 출력 디렉토리 결정
+    server_dir, package_name = _resolve_java_output_dir(copied_policy_root, copied_module_root)
+
+    # 프로젝트 타입 감지
+    project_type = _detect_project_type(copied_module_root)
+    is_kotlin = project_type in ("kotlin", "kmp")
+
+    # KMP는 반드시 androidMain/kotlin 하위에 생성
+    if project_type == "kmp":
+        android_main = os.path.join(copied_module_root, "src", "androidMain", "kotlin")
+        if os.path.exists(android_main):
+            pkg_path = package_name.replace(".", os.sep)
+            server_dir = os.path.join(android_main, pkg_path)
+            os.makedirs(server_dir, exist_ok=True)
+            print(f"[INFO] KMP 구조 감지 → androidMain/kotlin 하위에 생성: {server_dir}")
+        else:
+            print(f"[WARN] KMP이지만 androidMain/kotlin 디렉토리 없음, 기본 경로 사용")
+
+    ext = ".kt" if is_kotlin else ".java"
+    server_path = os.path.join(server_dir, f"PrivacyPolicyServer{ext}")
+
+    if os.path.exists(server_path):
+        print(f"[SKIP] PrivacyPolicyServer{ext} 이미 존재: {server_path}")
+        return server_path
+
+    server_code = (
+        _build_server_code_kt(package_name)
+        if is_kotlin
+        else _build_server_code_java(package_name)
+    )
+
     with open(server_path, "w", encoding="utf-8") as f:
         f.write(server_code)
-    print(f"[OK] PrivacyPolicyServer.java 생성 완료 → {server_path}")
+    print(f"[OK] PrivacyPolicyServer{ext} 생성 완료 ({project_type}) → {server_path}")
 
     return server_path
 

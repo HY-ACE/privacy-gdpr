@@ -32,20 +32,60 @@ def should_skip_dir(root):
 
 def is_allowed_path(root, file):
     """
-    app/src/main 중심으로 스캔 범위 제한
-    """
-    root_norm = root.replace("\\", "/")
-    in_app = "/app/" in root_norm or root_norm.endswith("/app")
+    스캔 대상 제한
 
-    if in_app:
-        if file.endswith(".gradle"):
-            return True
-        if "/app/src/main/" in root_norm:
-            return True
+    정책:
+    - app 밖 파일은 전부 허용
+    - app 내부는 실제 source set 만 허용
+    - build/generated 제외
+    """
+
+    path = os.path.join(root, file).replace("\\", "/")
+
+    # 분석 대상 확장자
+    if not file.endswith((
+        ".java",
+        ".kt",
+        ".xml",
+        ".gradle",
+        ".gradle.kts",
+        ".kts",
+        ".md",
+        ".html"
+    )):
         return False
 
-    return True
+    # build/generated 제거
+    skip_keywords = [
+        "/build/",
+        "/generated/",
+        "/intermediates/",
+        "/externalNativeBuild/",
+        "/.gradle/",
+        "/.kotlin/",
+        "/node_modules/",
+    ]
 
+    if any(k in path for k in skip_keywords):
+        return False
+
+    # gradle 파일은 항상 허용
+    if file.endswith((".gradle", ".gradle.kts", ".kts")):
+        return True
+
+    # app 밖은 전부 허용
+    if "/app/" not in path:
+        return True
+
+    # app 내부는 실제 source set 만 허용
+    allowed_keywords = [
+        "/src/main/",
+        "/src/commonMain/",
+        "/src/androidMain/",
+        "/src/iosMain/",
+    ]
+
+    return any(k in path for k in allowed_keywords)
 
 def walk_files():
     """
@@ -65,6 +105,7 @@ def walk_files():
         dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
 
         if should_skip_dir(root):
+            #print("[SKIP DIR]", root)
             continue
 
         for f in files:
@@ -644,8 +685,11 @@ def scan_kotlin_variable_keywords():
             # 정규식: val/var 변수 선언 중 문자열 할당
             # 예: val pp = "Privacy Policy 내용"
             # 정규식을 통해 4가지 경우를 동시에 처리(""" """, ''' ''', " ", ' ')
-            pattern_1 = r'\b(val|var)\s+(\w+)\s*=\s*(?:"""(.*?)"""|\'\'\'(.*?)\'\'\'|"(.*?)"|\'(.*?)\')'    
-            matches_1 = re.finditer(pattern_1, content, re.DOTALL | re.IGNORECASE)
+            pattern_1 = re.compile(
+                r'\b(?:override\s+|private\s+|public\s+|internal\s+|protected\s+|const\s+)*(val|var)\s+(\w+)\s*(?::\s*[^=]+)?\s*=\s*(?:"""(.*?)"""|\'\'\'(.*?)\'\'\'|"(.*?)"|\'(.*?)\')',
+                re.DOTALL | re.IGNORECASE
+            )
+            matches_1 = pattern_1.finditer(content)
 
             for m in matches_1:
                 var_type = m.group(1)
@@ -708,14 +752,6 @@ def scan_kotlin_variable_keywords():
                 content,
                 flags=re.DOTALL
             )   # 문자열 공백 치환 
-            '''
-            content_no_strings = re.sub(
-                r'(//.*?$|/\*.*?\*/)',
-                lambda m: ' ' * len(m.group()),
-                content_no_strings,
-                flags=re.MULTILINE | re.DOTALL
-            )   # 주석 제거
-            '''
 
             pattern_3 = r'\b[A-Za-z_]\w*\b'
             matches_3 = re.finditer(pattern_3, content_no_strings, re.IGNORECASE)
@@ -752,7 +788,7 @@ def scan_file_loading():
     var_map = build_global_var_map()
 
     pattern = re.compile(
-        r'\b(\w+)\.(loadUrl|openFile|view)\s*\(',
+        r'(\b(\w+)\.(loadUrl|openFile|view|openUri|launchUrl)\s*\()|(Intent\s*\([^)]*ACTION_VIEW)',
         re.IGNORECASE
     )
 
