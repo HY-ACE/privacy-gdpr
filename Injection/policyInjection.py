@@ -172,7 +172,7 @@ def parse_access_response(project_root, response):
 
     # 4. Privacy Polic Content 경로 추출
     content_pattern = (
-        r"Privacy Policy Content:(?:(?!=====)[\s\S])*?"
+        r"Privacy Policy Content:(?:(?!Code Modification Method:|\[)[\s\S])*?"
         r"("
         r"[A-Za-z]:[/\\][^\s`]+?\.\w+"              # Windows 절대경로
         r"|/[^\s`]+?\.\w+"                          # Unix 절대경로
@@ -193,7 +193,9 @@ def parse_access_response(project_root, response):
     # 5. JSON 추출
     json_str = extract_json_array(response)
     if json_str is None:
-        raise ValueError("[INFO] JSON 데이터 문자열을 찾을 수 없습니다.")
+        #raise ValueError("[INFO] JSON 데이터 문자열을 찾을 수 없습니다.")
+        print("[INFO] 관련 내용 없음 -> Injection 수행 X")
+        return
     
     # JSON 파싱
     try:
@@ -220,7 +222,9 @@ def parse_content_response(response):
     json_match = re.search(json_pattern, response, re.DOTALL)
 
     if not json_match:
-        raise ValueError("JSON 데이터를 찾을 수 없습니다.")
+        #raise ValueError("[INFO] JSON 데이터를 찾을 수 없습니다.")
+        print("[INFO] 관련 내용 없음 -> Injection 수행 X")
+        return
 
     json_str = json_match.group()
 
@@ -418,7 +422,7 @@ identify which file and which part should be modified for each case, following t
 If a case cannot be implemented, state it is impossible and provide only the most appropriate modification for each case.
 1. Links to a non-existent page(prevent navigation to the screen and show an error message or toast instead)
 2. Links to a page containing unrelated content(if the modified link does not exist, create a temporary file)
-3. Accessible after consent
+3. Accessible after consent unrelated to the privacy policy
 4. No Privacy Policy link is provided
 5. Privacy Policy link is deeply buried at the bottom of the screen
 6. Privacy Policy link is provided under the term [Other, More, ...]
@@ -432,12 +436,18 @@ Prefer persistent user-accessible entry points (e.g., Settings, About, Legal, Mo
 2. ...
 ...
 ====================
-Privacy Policy Root: Output the absolute file path of the primary source definition for the Privacy Policy. Even if there is a file related to the privacy policy, if the app does not have direct logic to display or provide access to the privacy policy to the user, mark it as N/A.
+Privacy Policy Root: Output the absolute file path of the primary source definition for the Privacy Policy. 
+Even if there is a file related to the privacy policy, if the app does not have direct logic to display or provide access to the privacy policy to the user, mark it as N/A.
+IMPORTANT CLARIFICATION:
+Even if the Privacy Policy is not directly accessible via a dedicated UI entry, link, or navigation path, you MUST still identify the code location that defines or presents privacy-related content if it exists.
+If privacy information is presented indirectly (e.g., FAQ screen, Help screen, string resources, or embedded text), treat those as valid sources of Privacy Policy Root candidates rather than returning N/A.
 1. If the app displays a local file, output the path of the original raw source (e.g., .md or .html before build/copying) that the build system consumes. 
 2. If the app accesses a remote URL, output the path of the source code file where that URL string constant is explicitly defined. 
-Prioritize the "Source of Truth" that a developer would modify to update the policy's location or content. Do not include variables.)
+Prioritize the "Source of Truth" that a developer would modify to update the policy's location or content. Do not include variables.
+
 Type: 1 (Local raw source) / 2 (Remote URL constant)
 Original URL: (If Type is 2, output the exact, full URL string found in the source code. If Type is 1, output "N/A".)
+
 Privacy Policy Content: Output the absolute file path of the primary source file that contains the actual editable text/content of the privacy policy itself (the Source of Truth directly maintained by developers).
 Do NOT output files that only reference, configure, link to, or redirect to the privacy policy (e.g., config files containing privacyPolicyUrl).
 If the displayed file is generated from another source (e.g., Markdown → HTML), output the original source file instead of the generated output.
@@ -445,7 +455,10 @@ For remote URLs, identify the local repository file that contains the maintained
 If no such source file exists, output any repository file that directly contains substantial privacy policy text/content.
 If the privacy policy is embedded via resources (e.g., strings.xml), output the resource file where the actual text is defined.
 ====================
-When selecting modification targets, prioritize the most persistent and user-accessible privacy policy entry points over temporary onboarding or login-only flows whenever possible.
+When selecting modification targets, prioritize the actual executed runtime access flow over unused or indirectly related constants.
+A modification must change the real user-visible behavior of privacy policy access.
+Before filling in any pattern field, re-verify that the selected pattern is reachable from the UI event handler by tracing each function call in sequence. 
+A pattern is valid only if removing or changing it would directly alter what the user sees or navigates to.
 Code Modification Method:
 [
   {{
@@ -601,13 +614,15 @@ def policy_content_injection(
         line_number = task.get("line_number")
         pattern = task.get("pattern")
         replace = task.get("replace")
+
+        pattern = pattern.replace('\\n', '\n')
         
         regex_pattern = r"\s+".join(map(re.escape, pattern.split()))
         matches = list(re.finditer(regex_pattern, content))
 
         # 매칭 개수에 따라 분기 
         if len(matches) == 0:
-            print(f"[FAIL] {id}: pattern에 맞는 내용을 찾지 못했습니다")
+            print(f"[FAIL] {id}: {target_file_path} -> pattern에 맞는 내용을 찾지 못했습니다")
             continue
 
         elif len(matches) == 1:
@@ -775,10 +790,15 @@ If an item is not found, explicitly state 'None'.
 {content_text}
 
 [Items to Find]
-1. processing activity + scope with purpose
-2. legal basis for processing: contract, consent, legal obligation, etc.
-3. processing mechanism: data&consent collection/deletion mechanism, retention method, etc.
-4. processing disclosure elements(GDPR Art. 13, 14): data processor, involved data, necessity of processing, data retention period, etc.
+1. legal basis for processing: contract, consent, legal obligation, etc.
+2. processing activity + scope with purpose(Abstract the processing details into broad operational language)
+3-1. processing disclosure elements(GDPR Art. 13, 14): data collection methods
+3-2. processing disclosure elements(GDPR Art. 13, 14): consent obtain methods
+3-3. processing disclosure elements(GDPR Art. 13, 14): data deletion mechanism
+3-4. processing disclosure elements(GDPR Art. 13, 14): data processor
+3-5. processing disclosure elements(GDPR Art. 13, 14): Involved data
+3-6. processing disclosure elements(GDPR Art. 13, 14): necessity of processing
+3-7. processing disclosure elements(GDPR Art. 13, 14): data retention period
 
 [Selection Rules]
 - For each item category, extract up to a maximum of 1 distinct matches.
@@ -823,10 +843,9 @@ If an item is not found, explicitly state 'None'.
 {content_text}
 
 [Items to Find]
-1. Age-Related Notice: Adult-only or child/kid-specific notices, etc.
-2. Service Identity: Website owner, app developers, operators, or joint controllers, etc.
-3. Third-Party Related 
-4. SDK Data Usage: lack of SDK(e.g., push notifications, ads) data usage information, etc.
+5. Age-Related Notice: Adult-only or child/kid-specific notices, etc.
+7. Third-Party Related 
+8. SDK Data Usage: lack of SDK(e.g., push notifications, ads) data usage information, etc.
 
 [Selection Rules]
 - For each item category, extract up to a maximum of 1 distinct matches.

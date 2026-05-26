@@ -211,6 +211,33 @@ def build_global_var_map():
 
     return var_map
 
+def build_local_var_map(content):
+    var_map = {}
+
+    # Java 로컬/필드 변수
+    pattern_java = r'\b(?:String|Uri|URL|CharSequence)\s+(\w+)\s*=\s*"([^"]*)"'
+    for m in re.finditer(pattern_java, content):
+        name, value = m.group(1), m.group(2)
+        if name not in var_map:  # 첫 선언 우선 (재할당 무시)
+            var_map[name] = {
+                "value": value,
+                "path": None,   # 호출자가 path를 채운다
+                "index": m.start()
+            }
+
+    # Kotlin val/var 
+    pattern_kt = r'\b(?:val|var)\s+(\w+)\s*(?::\s*[\w<>?,\s]+)?\s*=\s*"([^"]*)"'
+    for m in re.finditer(pattern_kt, content):
+        name, value = m.group(1), m.group(2)
+        if name not in var_map:
+            var_map[name] = {
+                "value": value,
+                "path": None,
+                "index": m.start()
+            }
+
+    return var_map
+
 
 def extract_blocks(content):
     blocks = []
@@ -572,7 +599,7 @@ def scan_string_references_code():
             path = os.path.join(root, f)
             content = read_file(path)
 
-            matches = list(re.finditer(r'R\.string\.(\w+)', content))
+            matches = list(re.finditer(r'(?:R|Res)\.string\.(\w+)', content))
 
             if matches:
                 code_to_strings[path] = set(m.group(1) for m in matches)
@@ -667,20 +694,40 @@ def scan_activity_navigation():
                                 "snippet": "\t(Activity Navigation)"  
                             })
 
-def scan_kotlin_variable_keywords():
-    """
-    Kotlin 파일에서 아래를 탐지 
-    1) val/var 문자열
-    2) 함수 파라미터 문자열
-    3) 식별자 기반 
-    """
-
+def scan_variable_keywords():
     seen = set()  # 중복 제거
 
     for root, f in walk_files():
-        if f.endswith(".kt"):
+        if f.endswith((".kt", ".java")):
             path = os.path.join(root, f)
             content = read_file(path)
+
+            is_java = f.endswith(".java")  # 언어 구분 플래그
+
+            # Java 전용 패턴 
+            if is_java:
+                # String url = "...";  (람다/메서드 내부 로컬 변수 포함)
+                pattern_java = r'\b(?:String|Uri|URL|CharSequence)\s+(\w+)\s*=\s*"([^"]*)"'
+                for m in re.finditer(pattern_java, content, re.IGNORECASE):
+                    var_name  = m.group(1)
+                    var_value = m.group(2)
+                    index     = m.start()
+
+                    matched_keywords = [k for k in KEYWORDS if k.lower() in var_value.lower()]
+                    if not matched_keywords:
+                        continue
+
+                    key = (path, var_name, index)
+                    if key in seen:
+                        continue
+                    seen.add(key)
+
+                    results["activities"].append({
+                        "path": path,
+                        "reason": f"Java String '{var_name}' contains keywords {matched_keywords}",
+                        "snippet": extract_snippet_index(content, index)
+                    })
+                continue
 
             # 정규식: val/var 변수 선언 중 문자열 할당
             # 예: val pp = "Privacy Policy 내용"
@@ -785,10 +832,15 @@ def scan_file_loading():
     HTML 파일 로딩 코드 탐지
     (WebView, openFile, loadUrl 등)
     """
-    var_map = build_global_var_map()
+    global_var_map = build_global_var_map()
 
-    pattern = re.compile(
+    wrapper_pattern = re.compile(
         r'(\b(\w+)\.(loadUrl|openFile|view|openUri|launchUrl)\s*\()|(Intent\s*\([^)]*ACTION_VIEW)',
+        re.IGNORECASE
+    )
+
+    uri_parse_pattern = re.compile(
+        r'Uri\.parse\s*\(\s*([^)]+?)\s*\)',
         re.IGNORECASE
     )
 
@@ -799,7 +851,12 @@ def scan_file_loading():
         path = os.path.join(root, f)
         content = read_file(path)
 
-        for m in pattern.finditer(content):
+        local_var_map = build_local_var_map(content)
+        for entry in local_var_map.values():
+            entry["path"] = path          # path 주입
+        merged_var_map = {**global_var_map, **local_var_map}
+
+        for m in wrapper_pattern.finditer(content):
             obj = m.group(1)
             func = m.group(2)
 
@@ -826,9 +883,9 @@ def scan_file_loading():
                 # 2. 단순 변수
                 # ex) String PRIVACY_URI = "privacy.html";
                 #     loadUrl(PRIVACY_URI);
-                elif a in var_map:
-                    value_path = var_map[a]["path"]
-                    value_to_check = var_map[a]["value"]
+                elif a in merged_var_map:
+                    value_path = merged_var_map[a]["path"]
+                    value_to_check = merged_var_map[a]["value"]
                     value_source = a
 
                 # 3. 클래스 변수
@@ -838,13 +895,14 @@ def scan_file_loading():
                     member_match = re.match(r'(\w+)\.(\w+)', a)
                     if member_match:
                         var_name = member_match.group(2)
-                        if var_name in var_map:
-                            value_path = var_map[var_name]["path"]
-                            value_to_check = var_map[var_name]["value"]
+                        if var_name in merged_var_map:
+                            value_path = merged_var_map[var_name]["path"]
+                            value_to_check = merged_var_map[var_name]["value"]
                             value_source = a
 
                 # 4. Uri.parse(...)
                 # ex) Helper.view(ctx, Uri.parse(Const.PRIVACY_URI), false)
+                #     loadUrl(Uri.parse(...))
                 uri_match = re.search(r'Uri\.parse\(\s*([^)]+)\s*\)', a)
 
                 if uri_match:
@@ -858,9 +916,9 @@ def scan_file_loading():
                         value_source = inner
 
                     # ex) Uri.parse(PRIVACY_URI)
-                    elif inner in var_map:
-                        value_path = var_map[inner]["path"]
-                        value_to_check = var_map[inner]["value"]
+                    elif inner in merged_var_map:
+                        value_path = merged_var_map[inner]["path"]
+                        value_to_check = merged_var_map[inner]["value"]
                         value_source = inner
 
                     # ex) Uri.parse(Const.PRIVACY_URI)
@@ -868,9 +926,9 @@ def scan_file_loading():
                         member_match = re.match(r'(\w+)\.(\w+)', inner)
                         if member_match:
                             var_name = member_match.group(2)
-                            if var_name in var_map:
-                                value_path = var_map[var_name]["path"]
-                                value_to_check = var_map[var_name]["value"]
+                            if var_name in merged_var_map:
+                                value_path = merged_var_map[var_name]["path"]
+                                value_to_check = merged_var_map[var_name]["value"]
                                 value_source = inner
 
                 if value_to_check:
@@ -886,6 +944,52 @@ def scan_file_loading():
                     results["file_loads"].append({
                         "path": path,
                         "reason": f"{func} -> {path} - {src} ({v})",
+                        "snippet": extract_snippet_index(content, m.start())
+                    })
+
+        for m in uri_parse_pattern.finditer(content):
+            arg = m.group(1).strip()
+            value_to_check = None
+            value_path = path
+
+            # 케이스 1: 문자열 리터럴
+            # Uri.parse("https://briarproject.org/privacy-policy/")
+            str_match = re.match(r'["\']([^"\']*)["\']', arg)
+            if str_match:
+                value_to_check = str_match.group(1)
+
+            # 케이스 2: 단순 변수 (로컬 변수 포함)
+            # Uri.parse(url)  ← 람다 안의 String url = "..."
+            elif arg in merged_var_map:
+                value_path = merged_var_map[arg]["path"] or path
+                value_to_check = merged_var_map[arg]["value"]
+
+            # 케이스 3: 클래스.변수
+            # Uri.parse(Const.PRIVACY_URL)
+            else:
+                member_match = re.match(r'(\w+)\.(\w+)', arg)
+                if member_match:
+                    var_name = member_match.group(2)
+                    if var_name in merged_var_map:
+                        value_path = merged_var_map[var_name]["path"] or path
+                        value_to_check = merged_var_map[var_name]["value"]
+
+            if not value_to_check:
+                continue
+
+            v_lower = value_to_check.lower()
+            if "privacy" in v_lower and (
+                v_lower.startswith("http") or ".html" in v_lower or "/" in v_lower
+            ):
+                # 기존 결과와 중복 방지 (같은 path+value 조합)
+                already = any(
+                    r["path"] == value_path and value_to_check in r["reason"]
+                    for r in results["file_loads"]
+                )
+                if not already:
+                    results["file_loads"].append({
+                        "path": value_path,
+                        "reason": f"Uri.parse → {value_to_check}",
                         "snippet": extract_snippet_index(content, m.start())
                     })
 
@@ -1019,14 +1123,13 @@ def run_scan(project_root):
     for k in results:
         results[k] = []
 
-    # 자바
     scan_xml_intents()
     scan_activities()
     scan_file_loading()
     scan_gradle()
     scan_docs()
-    # 코틀린
-    scan_kotlin_variable_keywords()
+
+    scan_variable_keywords()
 
     scan_string_references_code()
 

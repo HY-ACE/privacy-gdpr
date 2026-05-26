@@ -39,6 +39,8 @@ def main():
     inject_dir = os.path.join(os.path.dirname(project_root), f"injection_{timestamp}")
     os.makedirs(inject_dir, exist_ok=True)
 
+    print(f"\n[OUTPUT] {inject_dir}\n", file=sys.stderr)
+
     # LLM 응답 기록용
     output_path = os.path.join(inject_dir, f"llm_{timestamp}.txt")
     sys.stdout = open(output_path, "w", encoding="utf-8")
