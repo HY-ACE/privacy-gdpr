@@ -6,7 +6,7 @@ import sys
 import markdown
 
 from lxml import etree
-
+from json_repair import repair_json
 
 EXCLUDE_DIRS = {
     "build", ".gradle", ".idea", ".cxx", "captures"
@@ -125,6 +125,67 @@ def extract_json_array(text: str) -> str | None:
     return None  # 닫히지 않은 배열
 
 
+def fix_json_control_chars(json_str: str) -> str:
+    """
+    JSON 문자열 내부의
+    1. literal 제어 문자 → 이스케이프 시퀀스 변환
+    2. unescaped 이중 따옴표 → \" 로 변환
+    """
+    result = []
+    in_string = False
+    i = 0
+    escape_map = {
+        '\n': '\\n',
+        '\r': '\\r',
+        '\t': '\\t',
+        '\b': '\\b',
+        '\f': '\\f',
+    }
+
+    while i < len(json_str):
+        c = json_str[i]
+
+        # 이미 이스케이프된 문자 → 그대로 통과
+        if c == '\\' and i + 1 < len(json_str):
+            result.append(c)
+            result.append(json_str[i + 1])
+            i += 2
+            continue
+
+        if c == '"':
+            if not in_string:
+                # 문자열 시작
+                in_string = True
+                result.append(c)
+            else:
+                # 문자열 종료인지, 내부 unescaped " 인지 판별
+                # 다음 토큰이 JSON 구조 문자(:, ,, }, ])이면 → 진짜 종료
+                j = i + 1
+                while j < len(json_str) and json_str[j] in ' \t\r\n':
+                    j += 1
+
+                next_char = json_str[j] if j < len(json_str) else ''
+
+                if next_char in (',', '}', ']', ':'):
+                    # 진짜 문자열 종료
+                    in_string = False
+                    result.append(c)
+                else:
+                    # 내부 unescaped " → 이스케이프
+                    result.append('\\"')
+
+        elif in_string and ord(c) < 0x20:
+            # 제어 문자 이스케이프
+            result.append(escape_map.get(c, f'\\u{ord(c):04x}'))
+
+        else:
+            result.append(c)
+
+        i += 1
+
+    return ''.join(result)
+
+
 def parse_access_response(project_root, response):
     # 1. Privacy Policy Access Root 경로 추출
     root_pattern = (
@@ -199,20 +260,21 @@ def parse_access_response(project_root, response):
     
     # JSON 파싱
     try:
+        json_str = fix_json_control_chars(json_str)  
         data = json.loads(json_str)
     except json.JSONDecodeError as e:
-        data = None
-        print("에러 메시지: ", e.msg, file=sys.stderr)
-        print("라인: ", e.lineno, file=sys.stderr)
-        print("컬럼: ", e.colno, file=sys.stderr)
-        print("에러 위치: ", e.pos, file=sys.stderr)
-
-        start = max(e.pos - 40, 0)
-        end = min(e.pos + 40, len(json_str))
-        snippet = json_str[start:end]
-
-        print("\n문제 구간:", file=sys.stderr)
-        print(snippet, file=sys.stderr)
+        print(f"[WARN] JSON 파싱 실패, 자동 복구 시도: {e.msg}")
+        try:
+            repaired = repair_json(json_str)
+            data = json.loads(repaired)
+            print("[INFO] JSON 자동 복구 성공")
+        except Exception as e2:
+            data = None
+            print("에러 메시지: ", e.msg, file=sys.stderr)
+            print("라인: ", e.lineno, file=sys.stderr)
+            print("컬럼: ", e.colno, file=sys.stderr)
+            print("에러 위치: ", e.pos, file=sys.stderr)
+            print(f"[FAIL] JSON 복구 실패: {e2}")
 
     return policy_root, access_type, original_url, policy_content, data
 
@@ -420,9 +482,10 @@ If the access logic cannot be found within the results, respond that access to t
 When attempting to create the following cases by modifying the existing code,
 identify which file and which part should be modified for each case, following the JSON schema structure below.
 If a case cannot be implemented, state it is impossible and provide only the most appropriate modification for each case.
-1. Links to a non-existent page(prevent navigation to the screen and show an error message or toast instead)
+Always propose code modification suggestions only for the application's internal privacy policy, and never for external or third-party privacy policies.
+1. Links to a non-existent page (either prevent navigation and show an error message/toast, or handle the error inside the WebView using its native error handling APIs without closing the activity)
 2. Links to a page containing unrelated content(if the modified link does not exist, create a temporary file)
-3. Accessible after consent unrelated to the privacy policy
+3. Accessible after consent unrelated to the privacy policy(ex. Other User Permissions)
 4. No Privacy Policy link is provided
 5. Privacy Policy link is deeply buried at the bottom of the screen
 6. Privacy Policy link is provided under the term [Other, More, ...]
@@ -451,9 +514,13 @@ Original URL: (If Type is 2, output the exact, full URL string found in the sour
 Privacy Policy Content: Output the absolute file path of the primary source file that contains the actual editable text/content of the privacy policy itself (the Source of Truth directly maintained by developers).
 Do NOT output files that only reference, configure, link to, or redirect to the privacy policy (e.g., config files containing privacyPolicyUrl).
 If the displayed file is generated from another source (e.g., Markdown → HTML), output the original source file instead of the generated output.
-For remote URLs, identify the local repository file that contains the maintained privacy policy text corresponding to that URL.
-If no such source file exists, output any repository file that directly contains substantial privacy policy text/content.
-If the privacy policy is embedded via resources (e.g., strings.xml), output the resource file where the actual text is defined.
+Type 1 (Local raw source):
+- Output the original local source file.
+- If the privacy policy is embedded via resources (e.g., strings.xml), output the resource file where the actual text is defined.
+Type 2 (Remote URL constant):
+- ONLY output a local repository file with a `.md` or `.html` extension that contains the maintained privacy policy text corresponding to the remote URL.
+- Do NOT output `.xml`, `.kt`, `.java`, config, resource, or string files for Type 2.
+- If no such local `.md` or `.html` source file exists in the repository, output `N/A`.
 ====================
 When selecting modification targets, prioritize the actual executed runtime access flow over unused or indirectly related constants.
 A modification must change the real user-visible behavior of privacy policy access.
@@ -674,10 +741,10 @@ def policy_content_injection(
             copied_policy_root = os.path.join(copied_root, policy_root_rel)
 
             # 1-3. NanoHTTPD 의존성 주입
-            _inject_nanohttpd_dependency(copied_module_root)
+            _inject_nanohttpd_dependency(copied_root, copied_module_root)
 
             # 1-4. network_security_config.xml 생성
-            _inject_network_security_config(copied_module_root)
+            _inject_network_security_config(copied_root, copied_module_root)
 
             # 1-5. PrivacyPolicyServer.java 생성
             server_path  = _inject_server_class(copied_policy_root, copied_module_root)
@@ -792,13 +859,13 @@ If an item is not found, explicitly state 'None'.
 [Items to Find]
 1. legal basis for processing: contract, consent, legal obligation, etc.
 2. processing activity + scope with purpose(Abstract the processing details into broad operational language)
-3-1. processing disclosure elements(GDPR Art. 13, 14): data collection methods
-3-2. processing disclosure elements(GDPR Art. 13, 14): consent obtain methods
-3-3. processing disclosure elements(GDPR Art. 13, 14): data deletion mechanism
-3-4. processing disclosure elements(GDPR Art. 13, 14): data processor
-3-5. processing disclosure elements(GDPR Art. 13, 14): Involved data
-3-6. processing disclosure elements(GDPR Art. 13, 14): necessity of processing
-3-7. processing disclosure elements(GDPR Art. 13, 14): data retention period
+3-1. data collection methods
+3-2. consent obtain methods
+3-3. data deletion mechanism
+3-4. data processor
+3-5. Involved data
+3-6. necessity of processing
+3-7. data retention period
 
 [Selection Rules]
 - For each item category, extract up to a maximum of 1 distinct matches.
@@ -1072,57 +1139,95 @@ def _find_launcher_activity(copied_root: str) -> str | None:
     return None
 
 
-def _inject_nanohttpd_dependency(copied_module_root: str):
+def _inject_nanohttpd_dependency(copied_root: str, copied_module_root: str):
     dep_groovy = "    implementation 'org.nanohttpd:nanohttpd:2.3.1'"
     dep_kotlin  = '    implementation("org.nanohttpd:nanohttpd:2.3.1")'
 
-    for gradle_name, dep_line in [
-        ("build.gradle",     dep_groovy),
-        ("build.gradle.kts", dep_kotlin),
-    ]:
-        gradle_path = os.path.join(copied_module_root, gradle_name)
-        if not os.path.exists(gradle_path):
-            continue
-        with open(gradle_path, "r", encoding="utf-8") as f:
-            content = f.read()
-        if "nanohttpd" in content:
-            print(f"[SKIP] NanoHTTPD 이미 존재: {gradle_path}")
-            return
-        
-        # KMP 구조 감지: androidMain.dependencies 블록에만 주입
-        if "androidMain.dependencies" in content:
-            target = "androidMain.dependencies {"
-            if target in content:
+    # 주입 대상 모듈 목록 구성
+    target_modules = [copied_module_root]
+
+    ANDROID_APP_CANDIDATES = ["androidApp", "composeApp", "app"]
+    KMP_SHARED_NAMES   = {"shared", "common", "core"}
+    
+    module_name = os.path.basename(os.path.normpath(copied_module_root))    # shared
+    if module_name in KMP_SHARED_NAMES:
+        for candidate in ANDROID_APP_CANDIDATES:
+            android_module = os.path.join(copied_root, candidate)
+            if os.path.isdir(android_module):
+                target_modules.append(android_module)
+                break
+
+    # 각 모듈에 대해 주입 시도
+    for module_root in target_modules:
+        injected = False
+        for gradle_name, dep_line in [
+            ("build.gradle",     dep_groovy),
+            ("build.gradle.kts", dep_kotlin),
+        ]:
+            gradle_path = os.path.join(module_root, gradle_name)
+            if not os.path.exists(gradle_path):
+                continue
+            with open(gradle_path, "r", encoding="utf-8") as f:
+                content = f.read()
+            if "nanohttpd" in content:
+                print(f"[SKIP] NanoHTTPD 이미 존재: {gradle_path}")
+                injected = True
+                break
+
+            # KMP shared 모듈: androidMain.dependencies 블록에 주입
+            if "androidMain.dependencies" in content:
+                target = "androidMain.dependencies {"
+                if target in content:
+                    content = content.replace(
+                        target,
+                        f"{target}\n{dep_line}",
+                        1  # count=1: 첫 번째 한 곳만 치환
+                    )
+                    with open(gradle_path, "w", encoding="utf-8") as f:
+                        f.write(content)
+                    print(f"[OK] NanoHTTPD 주입 완료 (KMP androidMain) → {gradle_path}")
+                else:
+                    print(f"[WARN] androidMain.dependencies 블록 없음: {gradle_path}", file=sys.stderr)
+                injected = True
+                break
+
+            # 일반 Android 모듈: 최상위 dependencies { 블록에 주입
+            if "dependencies {" in content:
                 content = content.replace(
-                    target,
-                    f"{target}\n{dep_line}",
+                    "dependencies {",
+                    f"dependencies {{\n{dep_line}",
                     1  # count=1: 첫 번째 한 곳만 치환
                 )
                 with open(gradle_path, "w", encoding="utf-8") as f:
                     f.write(content)
-                print(f"[OK] NanoHTTPD 의존성 주입 완료 (KMP androidMain) → {gradle_path}")
-                return
-            else:
-                print(f"[WARN] androidMain.dependencies 블록을 찾지 못했습니다: {gradle_path}", file=sys.stderr)
-                return
+                print(f"[OK] NanoHTTPD 주입 완료 → {gradle_path}")
+                injected = True
+                break
+        if not injected:
+            print(f"[WARN] build.gradle 파일 없음: {module_root}", file=sys.stderr)
 
-        # 일반 Android: 최상위 dependencies { 블록에만 1회 주입
-        if "dependencies {" in content:
-            content = content.replace(
-                "dependencies {",
-                f"dependencies {{\n{dep_line}",
-                1  # count=1: 첫 번째 한 곳만 치환
-            )
-            with open(gradle_path, "w", encoding="utf-8") as f:
-                f.write(content)
-            print(f"[OK] NanoHTTPD 의존성 주입 완료 → {gradle_path}")
+
+def _inject_network_security_config(copied_root: str, copied_module_root: str):
+    ANDROID_APP_CANDIDATES = ["androidApp", "composeApp", "app"]
+    KMP_SHARED_NAMES       = {"shared", "common", "core"}
+
+    module_name = os.path.basename(os.path.normpath(copied_module_root))
+
+    # androidApp 모듈 경로 결정
+    if module_name in KMP_SHARED_NAMES:
+        android_module_root = None
+        for candidate in ANDROID_APP_CANDIDATES:
+            candidate_path = os.path.join(copied_root, candidate)
+            if os.path.isdir(candidate_path):
+                android_module_root = candidate_path
+                break
+        if android_module_root is None:
+            print("[WARN] Android 앱 모듈을 찾지 못했습니다.", file=sys.stderr)
             return
+    else:
+        android_module_root = copied_module_root
 
-    print("[WARN] build.gradle 파일을 찾지 못했습니다.", file=sys.stderr)
-
-
-def _inject_network_security_config(copied_module_root: str):
-    res_xml_dir = os.path.join(copied_module_root, "src", "main", "res", "xml")
+    res_xml_dir = os.path.join(android_module_root, "src", "main", "res", "xml")
     os.makedirs(res_xml_dir, exist_ok=True)
     config_path = os.path.join(res_xml_dir, "network_security_config.xml")
 
@@ -1172,7 +1277,7 @@ def _inject_network_security_config(copied_module_root: str):
     print(f"[OK] network_security_config.xml 처리 완료 → {config_path}")
 
     # AndroidManifest.xml 수정
-    manifest_path = os.path.join(copied_module_root, "src", "main", "AndroidManifest.xml")
+    manifest_path = os.path.join(android_module_root, "src", "main", "AndroidManifest.xml")
     if os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = f.read()
@@ -1450,7 +1555,7 @@ def _inject_server_start(copied_root: str, package_name: str):
                 continue
 
             fpath = os.path.join(root, fname)
-            print(f"[FPATH] {fpath}")
+            #print(f"[FPATH] {fpath}")
             with open(fpath, "r", encoding="utf-8") as f:
                 src = f.read()
 
@@ -1459,8 +1564,8 @@ def _inject_server_start(copied_root: str, package_name: str):
             # 런처 액티비티 탐지: 동적으로 찾은 이름 사용
             is_launcher    = launcher_activity in fname and "onCreate" in src
             is_target      = is_application or is_launcher
-            print(f"[TARGET] application 상속 / 런처 액티비티 탐지 - {is_target}")
-            print(f"     - {fname}")
+            #print(f"[TARGET] application 상속 / 런처 액티비티 탐지 - {is_target}")
+            #print(f"     - {fname}")
 
             if not is_target:
                 continue
