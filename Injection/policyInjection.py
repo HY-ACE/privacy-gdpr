@@ -252,7 +252,11 @@ def parse_access_response(project_root, response):
         print("[INFO] Privacy Policy Content를 찾을 수 없습니다.")
 
     # 5. JSON 추출
-    json_str = extract_json_array(response)
+    MARKER = "Code Modification Method:"
+    marker_pos = response.find(MARKER)
+    search_text = response[marker_pos + len(MARKER):] if marker_pos != -1 else response
+
+    json_str = extract_json_array(search_text)
     if json_str is None:
         #raise ValueError("[INFO] JSON 데이터 문자열을 찾을 수 없습니다.")
         print("[INFO] 관련 내용 없음 -> Injection 수행 X")
@@ -1281,15 +1285,41 @@ def _inject_network_security_config(copied_root: str, copied_module_root: str):
     if os.path.exists(manifest_path):
         with open(manifest_path, "r", encoding="utf-8") as f:
             manifest = f.read()
+
+        modified = False
+
+        # 1. INTERNET 권한 추가
+        if 'android.permission.INTERNET' not in manifest:
+            manifest = manifest.replace(
+                "<manifest",
+                '<manifest\n    xmlns:android="http://schemas.android.com/apk/res/android"',
+                1
+            ) if 'xmlns:android=' not in manifest else manifest
+
+            manifest = manifest.replace(
+                "<application",
+                '    <uses-permission android:name="android.permission.INTERNET"/>\n\n<application',
+                1
+            )
+
+            modified = True
+            print("[OK] INTERNET 권한 추가")
+            
+        # 2. networkSecurityConfig 추가
         if "networkSecurityConfig" not in manifest:
             manifest = manifest.replace(
                 "<application",
                 '<application\n        android:networkSecurityConfig="@xml/network_security_config"',
                 1
             )
+
+            modified = True
+            print("[OK] networkSecurityConfig 주입 완료")
+
+        if modified:
             with open(manifest_path, "w", encoding="utf-8") as f:
                 f.write(manifest)
-            print(f"[OK] networkSecurityConfig 주입 완료 → {manifest_path}")
+            print(f"[OK] AndroidManifest.xml 수정 완료 → {manifest_path}")
 
 
 def _resolve_java_output_dir(copied_policy_root: str, copied_module_root: str) -> tuple[str, str]:

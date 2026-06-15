@@ -363,6 +363,13 @@ def split_args(arg_str):
     return args
 
 
+def is_string_resource_file(content):
+    return bool(
+        re.search(r'<resources', content) and
+        re.search(r'<string\s', content)
+    )
+
+
 # ==============================
 # 탐지 로직
 # ==============================
@@ -574,16 +581,20 @@ def scan_string_references_layout():
 
     # strings.xml 분석
     for root, f in walk_files():
-        if f == "strings.xml":
-            string_xml_path = os.path.join(root, f)
-            content = read_file(string_xml_path)
+        if not f.endswith(".xml"):
+            continue
+        path = os.path.join(root, f)
+        content = read_file(path)
 
-            # layout 참조 처리
-            for layout_path, string_names in layout_to_strings.items():
-                process_strings_xml_and_refs_layout(
-                    string_xml_path, content, string_names, layout_path,
-                    layout_contents[layout_path], seen
-                )
+        if not is_string_resource_file(content):
+            continue
+
+        # layout 참조 처리
+        for layout_path, string_names in layout_to_strings.items():
+            process_strings_xml_and_refs_layout(
+                path, content, string_names, layout_path,
+                layout_contents[layout_path], seen
+            )
 
 def scan_string_references_code():
     """
@@ -606,15 +617,17 @@ def scan_string_references_code():
 
     # strings.xml 분석
     for root, f in walk_files():
-        if f == "strings.xml":
-            string_xml_path = os.path.join(root, f)
-            content = read_file(string_xml_path)
-            
-            # Code 참조 처리
-            for code_path, string_names in code_to_strings.items():
-                process_strings_xml_and_refs_code(
-                    string_xml_path, content, string_names, code_path, seen
-                )
+        if not f.endswith(".xml"):
+            continue
+        path = os.path.join(root, f)
+        content = read_file(path)
+        if not is_string_resource_file(content):
+            continue
+
+        for code_path, string_names in code_to_strings.items():
+            process_strings_xml_and_refs_code(
+                path, content, string_names, code_path, seen
+            )
 
 # 2) Activity 관련
 def scan_activities():
@@ -1094,7 +1107,7 @@ def scan_docs():
     """
     for root, f in walk_files():
         if f.lower().endswith((".md", ".html", ".txt")):
-            if "privacy" in f.lower():
+            if any(k in f.lower() for k in KEYWORDS):
                 results["docs"].append({
                     "path": os.path.join(root, f),
                     "reason": "privacy keyword in filename",
@@ -1171,12 +1184,12 @@ def print_results(results, project_root):
     '''
 
     unique_paths = set(item["path"] for _, item in unique_results)
-    '''
-    print("\n=== Path-Based Deduplication Result ===\n")
+    #'''
+    print(f"\n=== Path-Based Deduplication Result({len(unique_paths)} files) ===\n")
 
     for path in sorted(unique_paths):
         print(" -", path)
-    '''
+    #'''
     
     contents = []
 
