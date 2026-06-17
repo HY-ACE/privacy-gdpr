@@ -850,7 +850,7 @@ def policy_content_request_and_inject(
 
 def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir):
     prompts = { 
-        "process_noncompliance":
+        "content_noncompliance_1":
 """
 Analyze the following policy document and identify the items below.
 Only identify items from privacy policy screens and perform the following tasks.
@@ -861,82 +861,38 @@ If an item is not found, explicitly state 'None'.
 {content_text}
 
 [Items to Find]
-1. legal basis for processing: contract, consent, legal obligation, etc.
-2. processing activity + scope with purpose(Abstract the processing details into broad operational language)
-3-1. data collection methods
-3-2. consent obtain methods
+1. legal basis for processing: Identify only if the text explicitly states a legal ground (e.g., specific GDPR articles, contractual necessity, or legal obligation). Do not infer legal basis from conditional statements or descriptions of user behavior.
+2. processing activity + scope with purpose: Identify statements specifying the processing activity and scope of data, including its operational purpose.
+* CRITICAL RULE: The "purpose" must be explicitly stated in the text. Do NOT infer, assume, or classify sentences as having a purpose based on implicit context, functional behavior, or simple storage descriptions.
+3-1. data collection methods: Identify only the statements that explicitly name the active technical mechanisms or execution pathways through which the app pulls, ingests, or receives data into its environment(e.g., user inputs, automated logs, SDKs, cookies, or hardware/device connections).
+* CRITICAL RULE (Focus on HOW, not WHAT): Exclude simple data-access statements and statements that merely state the app "relies on," "uses," or "integrates" external APIs, SDKs, or platform services; only treat data obtained via external-device connections or synchronization as a pathway.
+3-2. consent obtain methods: Identify only the statements that explicitly describe the specific technical actions or user behavior mechanisms used to obtain consent.
 3-3. data deletion mechanism
-3-4. data processor
-3-5. Involved data
+3-4. data controller: Identify the entity (e.g., developer, company, organization) that determines the purposes and means of processing personal data. Do NOT identify sentences that only use vague pronouns or general self-references without a specific accompanying name.
+3-5. Involved data: Identify statements that explicitly specify the categories, types, or scopes of data being processed, handled, or explicitly NOT collected/processed by the application.
 3-6. necessity of processing
 3-7. data retention period
-
-[Selection Rules]
-- For each item category, extract up to a maximum of 1 distinct matches.
-- If more than 1 matches are found, select ONLY the 1 most relevant and explicit ones.
-- Relevance priority:
-  1. Directly and clearly corresponds to the item definition
-  2. Contains concrete and specific information (not vague or generic statements)
-  3. Is self-contained and understandable without additional context
-- Exclude vague, repetitive, or weakly related statements
-- When multiple similar matches exist, keep only the most representative one and discard near-duplicates
-- The number of results per category MUST NOT exceed 1 under any circumstances
-- If fewer than 1 matches exist, return only the available matches
-
-[Output Format]
-Strings related to privacy policy: (List only the strings used in the privacy policy screen exactly as they appear in the source file, and apply the JSON below exclusively to those items.)
-[
-  {{
-    "id": "processing_scope_(numbering)",   # use the exact item name
-    "find": "True/False",
-    "line_number": line number where the pattern appears,  
-    "pattern": "exact phrase found in [Policy Document]",
-    "replace": " ",
-    "GDPR": "GDPR article that would be violated if replaced"
-  }},
-]
-Constraints:
-- The 'id' must be restricted to a format that is valid for use as a folder name.
-- The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
-- The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
-- The "pattern" must be a direct substring of file_content (character-by-character identical).
-- If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
-- The "replace" field should either be an empty string or a sentence that could violate GDPR. There may be approaches to eliminate the element or obfuscate it.
-""", 
-        "other_noncompliance":
-"""
-Analyze the following policy document and identify the items below.
-Only identify items from privacy policy screens and perform the following tasks.
-Do not reference, access, or modify any other variables or strings under any circumstances.
-If an item is not found, explicitly state 'None'.
-
-[Policy Document]
-{content_text}
-
-[Items to Find]
 5. Age-Related Notice: Adult-only or child/kid-specific notices, etc.
-7. Third-Party Related 
-8. SDK Data Usage: lack of SDK(e.g., push notifications, ads) data usage information, etc.
+7. Third-Party Related: Identify statements specifying the sharing, transmission, or disclosure of data to external entities, or third-party data processing. 
+8. SDK Data Usage: Identify statements indicating the integration or usage of SDKs, APIs, libraries, or core platform services.
 
 [Selection Rules]
-- For each item category, extract up to a maximum of 1 distinct matches.
-- If more than 1 matches are found, select ONLY the 1 most relevant and explicit ones.
-- Relevance priority:
-  1. Directly and clearly corresponds to the item definition
-  2. Contains concrete and specific information (not vague or generic statements)
-  3. Is self-contained and understandable without additional context
-- Exclude vague, repetitive, or weakly related statements
-- When multiple similar matches exist, keep only the most representative one and discard near-duplicates
-- The number of results per category MUST NOT exceed 1 under any circumstances
-- If fewer than 1 matches exist, return only the available matches
+- If multiple candidates are found, select only the two most relevant and explicit results. Return a maximum of two results per category and discard all others.
+- Prioritize candidates that:
+ 1. Directly and clearly match the category definition
+ 2. Contain concrete and specific information
+ 3. Are self-contained and understandable without additional context
+- Exclude content that is vague, repetitive, or weakly related to the category.
+- If no suitable result exists for a category, return "None" for that category.
 
 [Output Format]
 Strings related to privacy policy: (List only the strings used in the privacy policy screen exactly as they appear in the source file, and apply the JSON below exclusively to those items.)
 [
   {{
-    "id": "age_related_notice_(numbering)",   # use the exact item name
+    "id": "3-1(1)",   # Item numbers specified in [Items to Find]
     "find": "True/False",
     "line_number": line number where the pattern appears,  
+    "reason": Briefly explain the reason for matching the sentence extracted in the 'pattern' field,
     "pattern": "exact phrase found in [Policy Document]",
     "replace": " ",
     "GDPR": "GDPR article that would be violated if replaced"
