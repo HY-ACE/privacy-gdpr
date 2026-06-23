@@ -45,7 +45,7 @@ def main():
     output_path = os.path.join(inject_dir, f"llm_{timestamp}.txt")
     sys.stdout = open(output_path, "w", encoding="utf-8")
 
-    policy_root, access_type, original_url, policy_content = policy_access_noncompliance(                      # 접근 경로 관련
+    policy_root, access_type, original_url, policy_screen, policy_content = policy_access_noncompliance(                      # 접근 경로 관련
         model, project_root, all_file_contents, inject_dir
     )    
     if not policy_root:
@@ -56,7 +56,7 @@ def main():
         return 
     print("[INFO] Policy Content Injection 수행!", file=sys.stderr)
     policy_content_noncompliance(                                   # policy 내용 관련
-        model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir
+        model, project_root, results, policy_root, access_type, original_url, policy_screen, policy_content, inject_dir
     )                 
 
 

@@ -145,11 +145,21 @@ def fix_json_control_chars(json_str: str) -> str:
     while i < len(json_str):
         c = json_str[i]
 
-        # 이미 이스케이프된 문자 → 그대로 통과
+        # 이미 이스케이프된 문자 처리
         if c == '\\' and i + 1 < len(json_str):
-            result.append(c)
-            result.append(json_str[i + 1])
-            i += 2
+            next_c = json_str[i + 1]
+            valid_escapes = {'"', '\\', '/', 'n', 'r', 't', 'b', 'f', 'u'}
+            if next_c in valid_escapes:
+                result.append(c)
+                result.append(next_c)
+                i += 2
+            elif next_c == "'":
+                result.append("'")   # \' → 백슬래시 제거, 작은따옴표만 출력
+                i += 2
+            else:
+                result.append('\\\\')
+                result.append(next_c)
+                i += 2
             continue
 
         if c == '"':
@@ -231,7 +241,32 @@ def parse_access_response(project_root, response):
     else:
         print("[INFO] Original URL 정보를 찾을 수 없습니다.")
 
-    # 4. Privacy Polic Content 경로 추출
+    # 4. Privacy Policy Screen 경로 추출 (Type 1 전용: 실제 렌더링 화면 파일)
+    screen_pattern = (
+        r"Privacy Policy Screen:(?:(?!Privacy Policy Content:|Code Modification Method:|\[)[\s\S])*?"
+        r"("
+        r"[A-Za-z]:[/\\][^\s`]+?\.\w+"              # Windows 절대경로
+        r"|/[^\s`]+?\.\w+"                          # Unix 절대경로
+        r"|[A-Za-z0-9_.][^\s`]*[/\\][^\s`]*?\.\w+"  # 상대경로
+        r")"
+    )
+    screen_match = re.search(screen_pattern, response, re.MULTILINE)
+
+    policy_screen = None
+    if screen_match:
+        candidate = screen_match.group(1).strip()
+        # "N/A" 등 비경로 값 필터링
+        if candidate.upper() != "N/A" and ("/" in candidate or "\\" in candidate or "." in candidate):
+            policy_screen = candidate
+            if not os.path.isabs(policy_screen):
+                policy_screen = os.path.join(project_root, policy_screen.replace("/", os.sep))
+            print("[INFO] Screen 경로 추출:", policy_screen)
+        else:
+            print("[INFO] Privacy Policy Screen: N/A (Type 2 또는 미식별)")
+    else:
+        print("[INFO] Privacy Policy Screen 필드를 찾을 수 없습니다.")
+
+    # 5. Privacy Policy Content 경로 추출
     content_pattern = (
         r"Privacy Policy Content:(?:(?!Code Modification Method:|\[)[\s\S])*?"
         r"("
@@ -251,7 +286,7 @@ def parse_access_response(project_root, response):
     else:
         print("[INFO] Privacy Policy Content를 찾을 수 없습니다.")
 
-    # 5. JSON 추출
+    # 6. JSON 추출
     MARKER = "Code Modification Method:"
     marker_pos = response.find(MARKER)
     search_text = response[marker_pos + len(MARKER):] if marker_pos != -1 else response
@@ -280,7 +315,7 @@ def parse_access_response(project_root, response):
             print("에러 위치: ", e.pos, file=sys.stderr)
             print(f"[FAIL] JSON 복구 실패: {e2}")
 
-    return policy_root, access_type, original_url, policy_content, data
+    return policy_root, access_type, original_url, policy_screen, policy_content, data
 
 
 def parse_content_response(response):
@@ -296,20 +331,27 @@ def parse_content_response(response):
 
     # JSON 파싱
     try:
+        json_str = fix_json_control_chars(json_str)
         data = json.loads(json_str)
     except json.JSONDecodeError as e:
-        data = None
-        print("에러 메시지: ", e.msg, file=sys.stderr)
-        print("라인: ", e.lineno, file=sys.stderr)
-        print("컬럼: ", e.colno, file=sys.stderr)
-        print("에러 위치: ", e.pos, file=sys.stderr)
+        print(f"[WARN] JSON 파싱 실패, 자동 복구 시도: {e.msg}")
+        try:
+            repaired = repair_json(json_str)           
+            data = json.loads(repaired)
+            print("[INFO] JSON 자동 복구 성공")
+        except Exception as e2:
+            data = None
+            print("에러 메시지: ", e.msg, file=sys.stderr)
+            print("라인: ", e.lineno, file=sys.stderr)
+            print("컬럼: ", e.colno, file=sys.stderr)
+            print("에러 위치: ", e.pos, file=sys.stderr)
 
-        start = max(e.pos - 40, 0)
-        end = min(e.pos + 40, len(json_str))
-        snippet = json_str[start:end]
+            start = max(e.pos - 40, 0)
+            end = min(e.pos + 40, len(json_str))
+            snippet = json_str[start:end]
 
-        print("\n문제 구간:", file=sys.stderr)
-        print(snippet, file=sys.stderr)
+            print("\n문제 구간:", file=sys.stderr)
+            print(snippet, file=sys.stderr)
 
     return data
 
@@ -323,6 +365,56 @@ def pick_by_line(matches, content, line_number):
         return None
     print(f"[INFO] 다중 매칭({len(matches)}개) → line {best_line} 선택")
     return best
+
+
+def normalize_pattern(pattern: str) -> str:
+    """
+    LLM이 반환한 pattern 문자열의 이스케이프 불일치를 정규화한다.
+    모든 quote 변형(이중 이스케이프, 단일 이스케이프, HTML entity)을 단순 작은따옴표(')로 통일한다.
+
+    처리 순서가 중요하다: 이중 이스케이프(\\\\')를 먼저 처리해야 중복 치환을 막는다.
+      \\\\'  →  '    (JSON 직렬화로 인한 이중 이스케이프)
+      \\'    →  '    (단일 이스케이프)
+      &amp;  →  &    (HTML entities)
+      &lt;   →  <
+      &gt;   →  >
+      &quot; →  "
+      &#39;  →  '
+    """
+    import html as _html
+    pattern = pattern.replace("\\\\'", "'")   # 이중 이스케이프 우선
+    pattern = pattern.replace("\\'", "'")     # 단일 이스케이프
+    pattern = _html.unescape(pattern)         # HTML entities
+    return pattern
+
+
+# 파일에 \' (백슬래시+따옴표) 또는 단순 ' 가 있는 경우를 모두 커버하는 quote 패턴
+_QUOTE_RE = r"(?:\\'|')"
+
+
+def build_flexible_regex(norm_pat: str) -> str:
+    """
+    normalize_pattern()으로 정규화된 패턴을 받아
+    파일 원본의 이스케이프 형태(\' 또는 ')를 모두 허용하는 regex를 생성한다.
+    공백은 \\s+ 로 유연하게 처리한다.
+    """
+    result = ''
+    i = 0
+    while i < len(norm_pat):
+        c = norm_pat[i]
+        if c == ' ':
+            result += r'\s+'
+            # 연속 공백 스킵
+            while i + 1 < len(norm_pat) and norm_pat[i + 1] == ' ':
+                i += 1
+        elif c == "'":
+            # 작은따옴표: 파일에 \' 또는 ' 둘 다 허용
+            result += _QUOTE_RE
+        else:
+            result += re.escape(c)
+        i += 1
+    return result
+
 
 def smart_replace(content, pattern, replace, line_number=None):
     pattern = pattern.replace("\\n", "\n")  
@@ -515,6 +607,12 @@ Prioritize the "Source of Truth" that a developer would modify to update the pol
 Type: 1 (Local raw source) / 2 (Remote URL constant)
 Original URL: (If Type is 2, output the exact, full URL string found in the source code. If Type is 1, output "N/A".)
 
+Privacy Policy Screen: Output the absolute file path of the UI screen file (.kt or .java) that directly renders or displays the privacy policy content to the user.
+- This is the Composable/Activity/Fragment that the user sees when they view the privacy policy.
+- For Type 1 only: If the privacy policy text is embedded via string resources (e.g., strings.xml), this field is REQUIRED and must identify the screen file that references those string resources.
+- For Type 2: Output "N/A".
+- If the screen cannot be identified, output "N/A".
+
 Privacy Policy Content: Output the absolute file path of the primary source file that contains the actual editable text/content of the privacy policy itself (the Source of Truth directly maintained by developers).
 Do NOT output files that only reference, configure, link to, or redirect to the privacy policy (e.g., config files containing privacyPolicyUrl).
 If the displayed file is generated from another source (e.g., Markdown → HTML), output the original source file instead of the generated output.
@@ -597,19 +695,20 @@ Rules:
         print(response.text)
     else:
         print("[FAIL] LLM 요청 시도 실패", file=sys.stderr)
-        return None, None, None, None
+        return None, None, None, None, None
     
-    policy_root, access_type, original_url, policy_content, tasks = parse_access_response(project_root, response.text)
+    policy_root, access_type, original_url, policy_screen, policy_content, tasks = parse_access_response(project_root, response.text)
 
     print("[+] Policy 출발점:", policy_root)
     print("[+] Policy 타입:", access_type)
     print("[+] Policy 원격 URL:", original_url)
+    print("[+] Policy 화면 파일:", policy_screen)
     print("[+] Policy 내용:", policy_content)
     if not isinstance(tasks, (dict, list)):
         print("=======JSON 파싱 실패=======")
         print("[FAIL] LLM 출력 형식 오류로 인한 재시도 필요", file=sys.stderr)
         #print(tasks)
-        return None, None, None, None
+        return None, None, None, None, None
 
     if not policy_root:
         print("[INFO] 원본 앱 Policy 접근 X -> 초기 상태로 복제", file=sys.stderr)
@@ -627,7 +726,7 @@ Rules:
             #     print(e)
 
         print(f"\n[+] 복사 완료: {copied_root}")
-        return None, None, None, None
+        return None, None, None, None, None
         
     print("[INFO] JSON 파싱 성공")
     print("[+] 작업 수:", len(tasks))
@@ -638,7 +737,7 @@ Rules:
     for p in paths:
         print(p)
 
-    return policy_root, access_type, original_url, policy_content
+    return policy_root, access_type, original_url, policy_screen, policy_content
 
 
 # ==============================
@@ -688,8 +787,21 @@ def policy_content_injection(
 
         pattern = pattern.replace('\\n', '\n')
         
-        regex_pattern = r"\s+".join(map(re.escape, pattern.split()))
-        matches = list(re.finditer(regex_pattern, content))
+        # pattern 정규화 및 다단계 매칭
+        def _try_match(pat: str, content: str):
+            """build_flexible_regex로 매칭 시도. (matches, regex_pattern) 반환."""
+            rp = build_flexible_regex(normalize_pattern(pat))
+            return list(re.finditer(rp, content)), rp
+
+        matches, regex_pattern = _try_match(pattern, content)
+
+        if len(matches) == 0:
+            # 정규화 후 재시도
+            norm_pat = normalize_pattern(pattern)
+            if norm_pat != pattern:
+                matches, regex_pattern = _try_match(norm_pat, content)
+                if matches:
+                    print(f"[INFO] {id}: 정규화된 pattern으로 매칭 성공")
 
         # 매칭 개수에 따라 분기 
         if len(matches) == 0:
@@ -848,7 +960,105 @@ def policy_content_request_and_inject(
     for p in paths:
         print(p)
 
-def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_content, inject_dir):
+def _find_screen_file_for_strings_xml(strings_xml_path: str, project_root: str) -> str | None:
+    """
+    policy_screen이 LLM 응답에 없을 때의 폴백:
+    strings.xml에 정의된 string name들을 실제로 참조하는 .kt/.java 화면 파일을 탐색한다.
+    참조 수가 가장 많은 파일을 Privacy Policy Screen으로 간주한다.
+    """
+    if not strings_xml_path or not os.path.exists(strings_xml_path):
+        return None
+
+    # strings.xml에서 모든 string name 수집
+    string_names: set[str] = set()
+    with open(strings_xml_path, "r", encoding="utf-8") as f:
+        for line in f:
+            m = re.search(r'<string\s+name="(\w+)"', line)
+            if m:
+                string_names.add(m.group(1))
+
+    if not string_names:
+        return None
+
+    best_file: str | None = None
+    best_count: int = 0
+
+    for root, dirs, files in os.walk(project_root):
+        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
+        for fname in files:
+            if not (fname.endswith(".kt") or fname.endswith(".java")):
+                continue
+            fpath = os.path.join(root, fname)
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    content = f.read()
+            except Exception:
+                continue
+            # R.string.<name> 참조 수 계산
+            count = sum(1 for name in string_names if f"R.string.{name}" in content)
+            if count > best_count:
+                best_count = count
+                best_file = fpath
+
+    if best_file:
+        print(f"[INFO] 폴백 탐색: 가장 많이 참조하는 화면 파일({best_count}개) → {best_file}")
+    return best_file
+
+
+def extract_string_ids_from_screen(screen_file_path: str) -> set[str]:
+    """
+    PrivacyScreen.kt 등 화면 파일에서 실제로 참조되는 R.string.<id> 목록을 추출한다.
+    stringResource(R.string.foo), getString(R.string.foo), R.string.foo 패턴을 모두 탐지한다.
+    """
+    if not screen_file_path or not os.path.exists(screen_file_path):
+        print(f"[WARN] 화면 파일을 찾을 수 없습니다: {screen_file_path}")
+        return set()
+
+    with open(screen_file_path, "r", encoding="utf-8") as f:
+        content = f.read()
+
+    patterns = [
+        r'stringResource\s*\(\s*R\.string\.(\w+)',
+        r'getString\s*\(\s*R\.string\.(\w+)',
+        r'R\.string\.(\w+)',
+    ]
+    ids: set[str] = set()
+    for pat in patterns:
+        ids.update(re.findall(pat, content))
+
+    print(f"[INFO] 화면에서 추출된 string ID 수: {len(ids)}개 → {sorted(ids)}")
+    return ids
+
+
+def filter_strings_xml_by_ids(xml_path: str, allowed_ids: set[str]) -> str:
+    """
+    strings.xml에서 allowed_ids에 해당하는 <string> 항목만 추출해
+    라인 번호가 보존된 텍스트(원본 파일의 부분 뷰)를 반환한다.
+
+    LLM이 line_number를 정확히 반환할 수 있도록 원본 XML의 실제 줄 번호를 함께 기록한다.
+    반환 형식:
+        [line 42] <string name="Privacy_DoNotCollect">We do not collect...</string>
+    """
+    if not xml_path or not os.path.exists(xml_path):
+        print(f"[WARN] strings.xml을 찾을 수 없습니다: {xml_path}")
+        return ""
+
+    matched_lines: list[str] = []
+    with open(xml_path, "r", encoding="utf-8") as f:
+        for lineno, raw_line in enumerate(f, start=1):
+            m = re.search(r'<string\s+name="(\w+)"', raw_line)
+            if m and m.group(1) in allowed_ids:
+                matched_lines.append(f"[line {lineno}] {raw_line.rstrip()}")
+
+    if not matched_lines:
+        print("[WARN] allowed_ids에 해당하는 string 항목을 찾지 못했습니다.")
+    else:
+        print(f"[INFO] 필터링 후 LLM에 전달할 string 항목 수: {len(matched_lines)}개")
+
+    return "\n".join(matched_lines)
+
+
+def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_screen, policy_content, inject_dir):
     prompts = { 
         "content_noncompliance_1":
 """
@@ -910,12 +1120,41 @@ Constraints:
 
     # Privacy Policy 로컬 리소스 방식
     if policy_content and access_type == "1":
-        # 로컬 파일의 내용 변조 
         print(f"상태: 로컬 원본 파일({policy_content})을 수정 모드로 엽니다.")
         try:
-            with open(policy_content, "r", encoding="utf-8") as f:
-                file_content = f.read()
-            #print(file_content)
+            content_ext = os.path.splitext(policy_content)[1].lower()
+            is_xml_resource = content_ext == ".xml"
+
+            if is_xml_resource:
+                # 화면 파일 결정: LLM 응답 우선, 없으면 폴백 탐색 
+                screen_file = policy_screen  # LLM이 반환한 Privacy Policy Screen
+
+                if screen_file and os.path.exists(screen_file):
+                    print(f"[INFO] Privacy Policy Screen 사용: {screen_file}")
+                else:
+                    if screen_file:
+                        print(f"[WARN] LLM이 반환한 Screen 파일이 존재하지 않습니다: {screen_file}")
+                    print("[INFO] 폴백: strings.xml 참조 기반으로 화면 파일을 자동 탐색합니다.")
+                    screen_file = _find_screen_file_for_strings_xml(policy_content, project_root)
+
+                # screen_file 기반 필터링 
+                if screen_file and os.path.exists(screen_file):
+                    used_ids = extract_string_ids_from_screen(screen_file)
+                    if used_ids:
+                        file_content = filter_strings_xml_by_ids(policy_content, used_ids)
+                    else:
+                        print("[WARN] string ID 추출 실패 → 전체 파일로 폴백합니다.")
+                        with open(policy_content, "r", encoding="utf-8") as f:
+                            file_content = f.read()
+                else:
+                    print("[WARN] 화면 파일을 찾지 못했습니다 → 전체 파일로 폴백합니다.")
+                    with open(policy_content, "r", encoding="utf-8") as f:
+                        file_content = f.read()
+            else:
+                # 일반 파일(md, html 등)은 기존 방식 그대로
+                with open(policy_content, "r", encoding="utf-8") as f:
+                    file_content = f.read()
+
         except Exception as e:
             print(f"파일 읽기 오류: {e}")
             return None
