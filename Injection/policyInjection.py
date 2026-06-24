@@ -4,6 +4,7 @@ import re
 import shutil
 import sys
 import markdown
+import html 
 
 from lxml import etree
 from json_repair import repair_json
@@ -16,18 +17,13 @@ EXCLUDE_FILES = {
     ".DS_Store"
 }
 
+ANDROID_APP_CANDIDATES = ["androidApp", "composeApp", "app"]
+KMP_SHARED_NAMES   = {"shared", "common", "core"}
+
 
 # ==============================
 # 유틸
 # ==============================
-def should_exclude(path):
-    parts = path.split(os.sep)
-    for p in parts:
-        if p in EXCLUDE_DIRS:
-            return True
-    return False
-
-
 def safe_copy_project(src_root, dst_root):
     errors = []
 
@@ -319,15 +315,11 @@ def parse_access_response(project_root, response):
 
 
 def parse_content_response(response):
-    json_pattern = r'\[\s*\{.*?\}\s*\]'
-    json_match = re.search(json_pattern, response, re.DOTALL)
+    json_str = extract_json_array(response)
 
-    if not json_match:
-        #raise ValueError("[INFO] JSON 데이터를 찾을 수 없습니다.")
+    if not json_str:
         print("[INFO] 관련 내용 없음 -> Injection 수행 X")
         return
-
-    json_str = json_match.group()
 
     # JSON 파싱
     try:
@@ -367,6 +359,7 @@ def pick_by_line(matches, content, line_number):
     return best
 
 
+# LLM이 반환한 pattern 문자열의 이스케이프 불일치를 정규화
 def normalize_pattern(pattern: str) -> str:
     """
     LLM이 반환한 pattern 문자열의 이스케이프 불일치를 정규화한다.
@@ -381,23 +374,21 @@ def normalize_pattern(pattern: str) -> str:
       &quot; →  "
       &#39;  →  '
     """
-    import html as _html
     pattern = pattern.replace("\\\\'", "'")   # 이중 이스케이프 우선
     pattern = pattern.replace("\\'", "'")     # 단일 이스케이프
-    pattern = _html.unescape(pattern)         # HTML entities
+    pattern = html.unescape(pattern)         # HTML entities
     return pattern
 
 
-# 파일에 \' (백슬래시+따옴표) 또는 단순 ' 가 있는 경우를 모두 커버하는 quote 패턴
-_QUOTE_RE = r"(?:\\'|')"
-
-
+# 파일 내 다양한 escape(\'/') 및 공백 형태를 허용하는 유연한 정규식으로 변환
 def build_flexible_regex(norm_pat: str) -> str:
     """
     normalize_pattern()으로 정규화된 패턴을 받아
     파일 원본의 이스케이프 형태(\' 또는 ')를 모두 허용하는 regex를 생성한다.
     공백은 \\s+ 로 유연하게 처리한다.
     """
+    quote_re = r"(?:\\'|')"
+
     result = ''
     i = 0
     while i < len(norm_pat):
@@ -409,11 +400,27 @@ def build_flexible_regex(norm_pat: str) -> str:
                 i += 1
         elif c == "'":
             # 작은따옴표: 파일에 \' 또는 ' 둘 다 허용
-            result += _QUOTE_RE
+            result += quote_re 
         else:
             result += re.escape(c)
         i += 1
     return result
+
+
+# 일반 텍스트 한 줄을 공백·줄바꿈 차이에 강한 정규식으로 변환
+def line_to_regex(line):
+    stripped = line.strip()
+    if not stripped:
+        return None
+    # 알파벳/숫자, 특수문자, 공백을 각각 분리
+    tokens = re.findall(r'[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+|\s+', stripped)
+    parts = []
+    for token in tokens:
+        if re.match(r'\s', token):
+            parts.append(r'\s*')   # 공백 → 유연하게
+        else:
+            parts.append(re.escape(token))  # 나머지 → 이스케이프
+    return r'\s*'.join(parts)
 
 
 def smart_replace(content, pattern, replace, line_number=None):
@@ -438,20 +445,6 @@ def smart_replace(content, pattern, replace, line_number=None):
         return content[:best.start()] + replace + content[best.end():]
 
     # === 2. Regex Match 경로 ===
-    def line_to_regex(line):
-        stripped = line.strip()
-        if not stripped:
-            return None
-        # 알파벳/숫자, 특수문자, 공백을 각각 분리
-        tokens = re.findall(r'[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+|\s+', stripped)
-        parts = []
-        for token in tokens:
-            if re.match(r'\s', token):
-                parts.append(r'\s*')   # 공백 → 유연하게
-            else:
-                parts.append(re.escape(token))  # 나머지 → 이스케이프
-        return r'\s*'.join(parts)
-
     line_regexes = [line_to_regex(l) for l in pattern.split('\n')]
     line_regexes = [r for r in line_regexes if r is not None]
     regex = r'\s*'.join(line_regexes)
@@ -552,9 +545,13 @@ def policy_access_injection(project_root, tasks, inject_dir):
                 if is_new_file:
                     os.makedirs(os.path.dirname(full_path), exist_ok=True)
                     file_contents[rel_path] = (new_content, True)
-                else:
-                    current_content, _ = file_contents.get(rel_path, (open(full_path, encoding="utf-8").read(), False))
+                elif rel_path in file_contents:
+                    # 같은 파일에 두 번째 이상 변경: 앞선 변경 결과 위에 누적 적용
+                    current_content, _ = file_contents[rel_path]
                     file_contents[rel_path] = (smart_replace(current_content, pattern, replace, line_number), False)
+                else:
+                    # 첫 번째 변경: 검증 단계에서 이미 계산된 new_content 재사용
+                    file_contents[rel_path] = (new_content, False)
 
             # 일괄 쓰기
             for rel_path, (content, is_new) in file_contents.items():
@@ -787,21 +784,8 @@ def policy_content_injection(
 
         pattern = pattern.replace('\\n', '\n')
         
-        # pattern 정규화 및 다단계 매칭
-        def _try_match(pat: str, content: str):
-            """build_flexible_regex로 매칭 시도. (matches, regex_pattern) 반환."""
-            rp = build_flexible_regex(normalize_pattern(pat))
-            return list(re.finditer(rp, content)), rp
-
-        matches, regex_pattern = _try_match(pattern, content)
-
-        if len(matches) == 0:
-            # 정규화 후 재시도
-            norm_pat = normalize_pattern(pattern)
-            if norm_pat != pattern:
-                matches, regex_pattern = _try_match(norm_pat, content)
-                if matches:
-                    print(f"[INFO] {id}: 정규화된 pattern으로 매칭 성공")
+        rp = build_flexible_regex(normalize_pattern(pattern))
+        matches = list(re.finditer(rp, content))
 
         # 매칭 개수에 따라 분기 
         if len(matches) == 0:
@@ -810,7 +794,7 @@ def policy_content_injection(
 
         elif len(matches) == 1:
             # 정확히 1곳만 매칭 → 안전하게 교체
-            new_content = re.sub(regex_pattern, replace, content, count=1)
+            new_content = re.sub(rp, replace, content, count=1)
 
         elif len(matches) > 1 and line_number:
             # 다중 매칭 → line_number 기준으로 가장 가까운 1개 선택
@@ -1116,6 +1100,7 @@ Constraints:
 - If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
 - The "replace" field should either be an empty string or a sentence that could violate GDPR. There may be approaches to eliminate the element or obfuscate it.  
 """,
+    # "content_noncompliance_2":
     }
 
     # Privacy Policy 로컬 리소스 방식
@@ -1344,9 +1329,6 @@ def _inject_nanohttpd_dependency(copied_root: str, copied_module_root: str):
 
     # 주입 대상 모듈 목록 구성
     target_modules = [copied_module_root]
-
-    ANDROID_APP_CANDIDATES = ["androidApp", "composeApp", "app"]
-    KMP_SHARED_NAMES   = {"shared", "common", "core"}
     
     module_name = os.path.basename(os.path.normpath(copied_module_root))    # shared
     if module_name in KMP_SHARED_NAMES:
@@ -1407,9 +1389,6 @@ def _inject_nanohttpd_dependency(copied_root: str, copied_module_root: str):
 
 
 def _inject_network_security_config(copied_root: str, copied_module_root: str):
-    ANDROID_APP_CANDIDATES = ["androidApp", "composeApp", "app"]
-    KMP_SHARED_NAMES       = {"shared", "common", "core"}
-
     module_name = os.path.basename(os.path.normpath(copied_module_root))
 
     # androidApp 모듈 경로 결정
@@ -1766,7 +1745,7 @@ def _inject_server_start(copied_root: str, package_name: str):
 
     # Manifest에서 실제 런처 액티비티명 동적 추출
     launcher_activity = _find_launcher_activity(copied_root) or "MainActivity"
-    print(f"[COPRIED+] {copied_root}")
+    print(f"[COPIED+] {copied_root}")
 
     for root, dirs, files in os.walk(copied_root):
 
@@ -1824,7 +1803,7 @@ def _inject_server_start(copied_root: str, package_name: str):
 
     print("[WARN] Application/MainActivity에서 onCreate()를 찾지 못했습니다.", file=sys.stderr)
 
-def _extract_package_from_path(file_path: str, src_root: str = "src/main/java") -> str | None:
+def _extract_package_from_path(file_path: str) -> str | None:
     """
     파일 경로에서 src/main/java 이후의 디렉토리 구조를 패키지명으로 변환
     
@@ -1833,7 +1812,6 @@ def _extract_package_from_path(file_path: str, src_root: str = "src/main/java") 
     app/src/main/kotlin/org/cis_india/wsreader/Foo.kt → org.cis_india.wsreader
     """
     normalized = file_path.replace("\\", "/")
-    src_root_normalized = src_root.replace("\\", "/")
 
     # src/main/java 또는 src/main/kotlin 기준으로 분리
     for base in ["src/main/java", "src/main/kotlin"]:
