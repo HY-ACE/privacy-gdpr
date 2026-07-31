@@ -121,6 +121,42 @@ def extract_json_array(text: str) -> str | None:
     return None  # 닫히지 않은 배열
 
 
+def extract_json_object(text: str) -> str | None:
+    """
+    텍스트에서 최상위 JSON 객체({...})를 추출한다.
+    배열([...]) 형태가 아닌, 단일 객체 형태의 응답을 처리하기 위해 사용.
+    """
+    start = text.find('{')
+    if start == -1:
+        return None
+
+    depth = 0
+    in_string = False
+    escape = False
+
+    for i, ch in enumerate(text[start:], start):
+        if escape:
+            escape = False
+            continue
+        if ch == '\\' and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+
+    return None
+
+
 def fix_json_control_chars(json_str: str) -> str:
     """
     JSON 문자열 내부의
@@ -193,6 +229,22 @@ def fix_json_control_chars(json_str: str) -> str:
 
 
 def parse_access_response(project_root, response):
+    # 0. 응답이 JSON 객체 형태인지 먼저 확인
+    _meta = {}
+    _obj_str = extract_json_object(response)
+    if _obj_str:
+        try:
+            _obj_str_fixed = fix_json_control_chars(_obj_str)
+            _obj = json.loads(_obj_str_fixed)
+        except json.JSONDecodeError:
+            try:
+                _obj = json.loads(repair_json(_obj_str))
+            except Exception:
+                _obj = {}
+        # JSON 객체에서 메타 필드 추출 (키 이름은 대소문자·공백 무시하여 매핑)
+        _key_map = {k.lower().replace(" ", "_"): v for k, v in _obj.items()}
+        _meta = _key_map   # privacy_policy_root, type, original_url, ...
+
     # 1. Privacy Policy Access Root 경로 추출
     root_pattern = (
         r"Privacy Policy Root:(?:(?!Type:)[\s\S])*?"
@@ -205,9 +257,12 @@ def parse_access_response(project_root, response):
     root_match = re.search(root_pattern, response, re.MULTILINE)
 
     policy_root = None
-    if root_match:
+    if "privacy_policy_root" in _meta and str(_meta["privacy_policy_root"]).strip() not in ("", "N/A", "n/a"):
+        policy_root = str(_meta["privacy_policy_root"]).strip()
+    elif root_match:
         policy_root = root_match.group(1).strip()
 
+    if policy_root:
         # 절대/상대 경로 구분
         if not os.path.isabs(policy_root):
             policy_root = os.path.join(project_root, policy_root.replace("/", os.sep))
@@ -218,7 +273,10 @@ def parse_access_response(project_root, response):
     # 2. Type 추출
     type_pattern = r"Type:\s*([12])"
     type_match = re.search(type_pattern, response)
-    access_type = type_match.group(1) if type_match else None
+    if "type" in _meta and str(_meta["type"]).strip() in ("1", "2"):
+        access_type = str(_meta["type"]).strip()
+    else:
+        access_type = type_match.group(1) if type_match else None
 
     if access_type:
         print(f"[INFO] 추출된 Type: {access_type} ({'Local' if access_type == '1' else 'Remote'})")
@@ -230,9 +288,13 @@ def parse_access_response(project_root, response):
     url_match = re.search(url_pattern, response)
     
     original_url = None
-    if url_match:
-        # 양끝 공백 제거 및 혹시 모를 따옴표("), 괄호(()) 제거
+    if "original_url" in _meta and str(_meta["original_url"]).strip() not in ("", "N/A", "n/a"):
+        original_url = str(_meta["original_url"]).strip()
+    elif url_match:
         original_url = url_match.group(1).strip().strip('"\'()')
+
+    if original_url:
+        # 양끝 공백 제거 및 혹시 모를 따옴표("), 괄호(()) 제거
         print(f"[INFO] Original URL 추출: {original_url}")
     else:
         print("[INFO] Original URL 정보를 찾을 수 없습니다.")
@@ -249,18 +311,20 @@ def parse_access_response(project_root, response):
     screen_match = re.search(screen_pattern, response, re.MULTILINE)
 
     policy_screen = None
-    if screen_match:
+    if "privacy_policy_screen" in _meta and str(_meta["privacy_policy_screen"]).strip() not in ("", "N/A", "n/a"):
+        candidate = str(_meta["privacy_policy_screen"]).strip()
+    elif screen_match:
         candidate = screen_match.group(1).strip()
-        # "N/A" 등 비경로 값 필터링
-        if candidate.upper() != "N/A" and ("/" in candidate or "\\" in candidate or "." in candidate):
-            policy_screen = candidate
-            if not os.path.isabs(policy_screen):
-                policy_screen = os.path.join(project_root, policy_screen.replace("/", os.sep))
-            print("[INFO] Screen 경로 추출:", policy_screen)
-        else:
-            print("[INFO] Privacy Policy Screen: N/A (Type 2 또는 미식별)")
     else:
-        print("[INFO] Privacy Policy Screen 필드를 찾을 수 없습니다.")
+        candidate = None
+
+    if candidate and candidate.upper() != "N/A" and ("/" in candidate or "\\" in candidate or "." in candidate):
+        policy_screen = candidate
+        if not os.path.isabs(policy_screen):
+            policy_screen = os.path.join(project_root, policy_screen.replace("/", os.sep))
+        print("[INFO] Screen 경로 추출:", policy_screen)
+    else:
+        print("[INFO] Privacy Policy Screen: N/A (Type 2 또는 미식별)")
 
     # 5. Privacy Policy Content 경로 추출
     content_pattern = (
@@ -274,8 +338,12 @@ def parse_access_response(project_root, response):
     content_match = re.search(content_pattern, response, re.MULTILINE)
     
     policy_content = None
-    if content_match:
+    if "privacy_policy_content" in _meta and str(_meta["privacy_policy_content"]).strip() not in ("", "N/A", "n/a"):
+        policy_content = str(_meta["privacy_policy_content"]).strip()
+    elif content_match:
         policy_content = content_match.group(1).strip()
+
+    if policy_content:
         if not os.path.isabs(policy_content):
             policy_content = os.path.join(project_root, policy_content.replace("/", os.sep))
         print("[INFO] Content 경로 추출:", policy_content)
@@ -283,33 +351,41 @@ def parse_access_response(project_root, response):
         print("[INFO] Privacy Policy Content를 찾을 수 없습니다.")
 
     # 6. JSON 추출
-    MARKER = "Code Modification Method:"
-    marker_pos = response.find(MARKER)
-    search_text = response[marker_pos + len(MARKER):] if marker_pos != -1 else response
+    data = None
+    _cm_key = "code_modification_method"
+    if _cm_key in _meta and isinstance(_meta[_cm_key], list):
+        data = _meta[_cm_key]
+        print("[INFO] JSON 객체에서 Code Modification Method 추출 성공")
+    else:
+        MARKER = "Code Modification Method:"
+        marker_pos = response.find(MARKER)
+        search_text = response[marker_pos + len(MARKER):] if marker_pos != -1 else response
 
-    json_str = extract_json_array(search_text)
-    if json_str is None:
-        #raise ValueError("[INFO] JSON 데이터 문자열을 찾을 수 없습니다.")
-        print("[INFO] 관련 내용 없음 -> Injection 수행 X")
-        return
+        json_str = extract_json_array(search_text)
+        if json_str is None:
+            #raise ValueError("[INFO] JSON 데이터 문자열을 찾을 수 없습니다.")
+            print("[INFO] 관련 내용 없음 -> Injection 수행 X")
+            return
+        
+        json_str = json_str.rstrip().rstrip(',')
     
-    # JSON 파싱
-    try:
-        json_str = fix_json_control_chars(json_str)  
-        data = json.loads(json_str)
-    except json.JSONDecodeError as e:
-        print(f"[WARN] JSON 파싱 실패, 자동 복구 시도: {e.msg}")
+        # JSON 파싱
         try:
-            repaired = repair_json(json_str)
-            data = json.loads(repaired)
-            print("[INFO] JSON 자동 복구 성공")
-        except Exception as e2:
-            data = None
-            print("에러 메시지: ", e.msg, file=sys.stderr)
-            print("라인: ", e.lineno, file=sys.stderr)
-            print("컬럼: ", e.colno, file=sys.stderr)
-            print("에러 위치: ", e.pos, file=sys.stderr)
-            print(f"[FAIL] JSON 복구 실패: {e2}")
+            json_str = fix_json_control_chars(json_str)  
+            data = json.loads(json_str)
+        except json.JSONDecodeError as e:
+            print(f"[WARN] JSON 파싱 실패, 자동 복구 시도: {e.msg}")
+            try:
+                repaired = repair_json(json_str)
+                data = json.loads(repaired)
+                print("[INFO] JSON 자동 복구 성공")
+            except Exception as e2:
+                data = None
+                print("에러 메시지: ", e.msg, file=sys.stderr)
+                print("라인: ", e.lineno, file=sys.stderr)
+                print("컬럼: ", e.colno, file=sys.stderr)
+                print("에러 위치: ", e.pos, file=sys.stderr)
+                print(f"[FAIL] JSON 복구 실패: {e2}")
 
     return policy_root, access_type, original_url, policy_screen, policy_content, data
 
@@ -388,22 +464,33 @@ def build_flexible_regex(norm_pat: str) -> str:
     공백은 \\s+ 로 유연하게 처리한다.
     """
     quote_re = r"(?:\\'|')"
+    br_tag_re = re.compile(r'<\s*[bB][rR]\s*/?\s*>')
+    ws_or_br_re = r'(?:\s|<\s*[bB][rR]\s*/?\s*>)*'
 
-    result = ''
-    i = 0
-    while i < len(norm_pat):
-        c = norm_pat[i]
-        if c == ' ':
-            result += r'\s+'
-            # 연속 공백 스킵
-            while i + 1 < len(norm_pat) and norm_pat[i + 1] == ' ':
-                i += 1
-        elif c == "'":
-            # 작은따옴표: 파일에 \' 또는 ' 둘 다 허용
-            result += quote_re 
-        else:
-            result += re.escape(c)
-        i += 1
+    pieces = br_tag_re.split(norm_pat)
+
+    out_parts = []
+    for piece in pieces:
+        seg = ''
+        i = 0
+        while i < len(piece):
+            c = piece[i]
+            if c == ' ':
+                seg += r'\s+'
+                # 연속 공백 스킵
+                while i + 1 < len(piece) and piece[i + 1] == ' ':
+                    i += 1
+            elif c == "'":
+                # 작은따옴표: 파일에 \' 또는 ' 둘 다 허용
+                seg += quote_re
+            else:
+                seg += re.escape(c)
+            i += 1
+        out_parts.append(seg)
+
+    result = out_parts[0]
+    for seg in out_parts[1:]:
+        result += ws_or_br_re + seg
     return result
 
 
@@ -412,12 +499,20 @@ def line_to_regex(line):
     stripped = line.strip()
     if not stripped:
         return None
-    # 알파벳/숫자, 특수문자, 공백을 각각 분리
-    tokens = re.findall(r'[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+|\s+', stripped)
+    
+    br_tag_re = re.compile(r'<\s*[bB][rR]\s*/?\s*>')
+    BR_PLACEHOLDER = '\uE000BR\uE000'
+    stripped = br_tag_re.sub(BR_PLACEHOLDER, stripped)
+
+    tokens = re.findall(
+        re.escape(BR_PLACEHOLDER) + r'|[a-zA-Z0-9_]+|[^a-zA-Z0-9_\s]+|\s+', stripped
+    )
     parts = []
     for token in tokens:
-        if re.match(r'\s', token):
-            parts.append(r'\s*')   # 공백 → 유연하게
+        if token == BR_PLACEHOLDER:
+            parts.append(r'(?:\s|<\s*[bB][rR]\s*/?\s*>)*')
+        elif re.match(r'\s', token):
+            parts.append(r'\s*')            # 공백 → 유연하게
         else:
             parts.append(re.escape(token))  # 나머지 → 이스케이프
     return r'\s*'.join(parts)
@@ -944,6 +1039,26 @@ def policy_content_request_and_inject(
     for p in paths:
         print(p)
 
+# 텍스트 표시 속성만 대상으로 @string/ 추출 (layout_behavior 등 비텍스트 속성 제외)
+_LAYOUT_TEXT_ATTRS_RE = re.compile(
+    r'android:(?:text|hint|contentDescription|title|subtitle|label)\s*=\s*"@string/(\w+)"'
+)
+
+
+def _find_layout_xml(layout_name: str, project_root: str) -> str | None:
+    """
+    R.layout.<layout_name>에 해당하는 XML 파일을 프로젝트 내 res/layout* 디렉토리에서 탐색한다.
+    """
+    for root, dirs, files in os.walk(project_root):
+        dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
+        if not os.path.basename(root).startswith("layout"):
+            continue
+        target = f"{layout_name}.xml"
+        if target in files:
+            return os.path.join(root, target)
+    return None
+
+
 def _find_screen_file_for_strings_xml(strings_xml_path: str, project_root: str) -> str | None:
     """
     policy_screen이 LLM 응답에 없을 때의 폴백:
@@ -967,6 +1082,8 @@ def _find_screen_file_for_strings_xml(strings_xml_path: str, project_root: str) 
     best_file: str | None = None
     best_count: int = 0
 
+    layout_string_cache: dict[str, set[str]] = {}  # layout XML 탐색 중복 방지
+
     for root, dirs, files in os.walk(project_root):
         dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
         for fname in files:
@@ -978,64 +1095,140 @@ def _find_screen_file_for_strings_xml(strings_xml_path: str, project_root: str) 
                     content = f.read()
             except Exception:
                 continue
-            # R.string.<name> 참조 수 계산
-            count = sum(1 for name in string_names if f"R.string.{name}" in content)
+
+            # 직접 참조 수 (Android View: R.string.* / KMP: Res.string.*)
+            direct = sum(
+                1 for name in string_names
+                if f"R.string.{name}" in content or f"Res.string.{name}" in content
+            )
+
+            # layout 경유 참조 수 (텍스트 표시 속성만)
+            layout_indirect = 0
+            for layout_name in set(re.findall(r'R\.layout\.(\w+)', content)):
+                if layout_name not in layout_string_cache:
+                    layout_path = _find_layout_xml(layout_name, project_root)
+                    if layout_path:
+                        with open(layout_path, "r", encoding="utf-8") as f:
+                            layout_string_cache[layout_name] = set(_LAYOUT_TEXT_ATTRS_RE.findall(f.read()))
+                    else:
+                        layout_string_cache[layout_name] = set()
+                layout_indirect += len(layout_string_cache[layout_name] & string_names)
+
+            count = direct + layout_indirect
             if count > best_count:
                 best_count = count
                 best_file = fpath
 
     if best_file:
-        print(f"[INFO] 폴백 탐색: 가장 많이 참조하는 화면 파일({best_count}개) → {best_file}")
+        print(f"[INFO] 폴백 탐색: 가장 높은 참조 점수({best_count}개) 화면 파일 → {best_file}")
     return best_file
 
 
-def extract_string_ids_from_screen(screen_file_path: str) -> set[str]:
+def extract_filtered_strings_from_screen(
+    screen_file_path: str,
+    strings_xml_path: str,
+    project_root: str = "",
+) -> str:
     """
-    PrivacyScreen.kt 등 화면 파일에서 실제로 참조되는 R.string.<id> 목록을 추출한다.
-    stringResource(R.string.foo), getString(R.string.foo), R.string.foo 패턴을 모두 탐지한다.
+    화면 파일에서 실제로 표시되는 string ID를 수집하고,
+    strings.xml에서 해당 항목만 필터링해 라인 번호가 포함된 텍스트로 반환한다.
+
+    수집 경로:
+      1단계: 화면 파일의 R.string.* 직접 참조
+      2단계: 화면 파일의 R.layout.* → layout XML의 텍스트 표시 속성
+             (android:text, android:hint 등만 대상 — layout_behavior 등 비텍스트 속성 제외)
+
+    반환 형식:
+      [line 42] <string name="privacy_title">Privacy Policy</string>
     """
     if not screen_file_path or not os.path.exists(screen_file_path):
         print(f"[WARN] 화면 파일을 찾을 수 없습니다: {screen_file_path}")
-        return set()
+        return ""
 
     with open(screen_file_path, "r", encoding="utf-8") as f:
-        content = f.read()
+        screen_content = f.read()
 
-    patterns = [
+    ids: set[str] = set()
+
+    # 1단계: string ID 직접 참조 수집
+    # Android View 방식: R.string.<id>
+    for pat in [
         r'stringResource\s*\(\s*R\.string\.(\w+)',
         r'getString\s*\(\s*R\.string\.(\w+)',
         r'R\.string\.(\w+)',
-    ]
-    ids: set[str] = set()
-    for pat in patterns:
-        ids.update(re.findall(pat, content))
+    ]:
+        ids.update(re.findall(pat, screen_content))
 
-    print(f"[INFO] 화면에서 추출된 string ID 수: {len(ids)}개 → {sorted(ids)}")
-    return ids
+    # KMP Compose Resources 방식: Res.string.<id>
+    # ex) Res.string.how_about_privacy
+    #     stringResource(Res.string.how_about_privacy)
+    for pat in [
+        r'stringResource\s*\(\s*Res\.string\.(\w+)',
+        r'Res\.string\.(\w+)',
+    ]:
+        ids.update(re.findall(pat, screen_content))
 
+    # 2단계: R.layout.* → layout XML → 텍스트 표시 속성의 @string/* 만 수집
+    if project_root:
+        for layout_name in set(re.findall(r'R\.layout\.(\w+)', screen_content)):
+            layout_path = _find_layout_xml(layout_name, project_root)
+            if layout_path:
+                with open(layout_path, "r", encoding="utf-8") as f:
+                    layout_ids = set(_LAYOUT_TEXT_ATTRS_RE.findall(f.read()))
+                if layout_ids:
+                    print(f"[INFO] layout '{layout_name}.xml'에서 string ID {len(layout_ids)}개 추출: {sorted(layout_ids)}")
+                ids.update(layout_ids)
+            else:
+                print(f"[WARN] layout XML을 찾지 못했습니다: {layout_name}.xml")
 
-def filter_strings_xml_by_ids(xml_path: str, allowed_ids: set[str]) -> str:
-    """
-    strings.xml에서 allowed_ids에 해당하는 <string> 항목만 추출해
-    라인 번호가 보존된 텍스트(원본 파일의 부분 뷰)를 반환한다.
+    print(f"[INFO] 화면에서 수집된 string ID 총계: {len(ids)}개 → {sorted(ids)}")
 
-    LLM이 line_number를 정확히 반환할 수 있도록 원본 XML의 실제 줄 번호를 함께 기록한다.
-    반환 형식:
-        [line 42] <string name="Privacy_DoNotCollect">We do not collect...</string>
-    """
-    if not xml_path or not os.path.exists(xml_path):
-        print(f"[WARN] strings.xml을 찾을 수 없습니다: {xml_path}")
+    # strings.xml 필터링
+    if not strings_xml_path or not os.path.exists(strings_xml_path):
+        print(f"[WARN] strings.xml을 찾을 수 없습니다: {strings_xml_path}")
         return ""
 
+    if not ids:
+        print("[WARN] 수집된 string ID가 없습니다 → 전체 파일로 폴백합니다.")
+        with open(strings_xml_path, "r", encoding="utf-8") as f:
+            return f.read()
+
     matched_lines: list[str] = []
-    with open(xml_path, "r", encoding="utf-8") as f:
-        for lineno, raw_line in enumerate(f, start=1):
-            m = re.search(r'<string\s+name="(\w+)"', raw_line)
-            if m and m.group(1) in allowed_ids:
-                matched_lines.append(f"[line {lineno}] {raw_line.rstrip()}")
+    with open(strings_xml_path, "r", encoding="utf-8") as f:
+        xml_content = f.read()
+
+    # 각 줄의 시작 offset 목록 (이진 탐색으로 줄 번호 조회)
+    line_offsets: list[int] = [0]
+    for i, ch in enumerate(xml_content):
+        if ch == "\n":
+            line_offsets.append(i + 1)
+
+    def offset_to_lineno(offset: int) -> int:
+        """문자 offset → 1-indexed 줄 번호 (이진 탐색)"""
+        lo, hi = 0, len(line_offsets) - 1
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if line_offsets[mid] <= offset:
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo + 1
+
+    # <string name="...">...</string> 블록 전체를 매칭 (여러 줄 포함)
+    pattern = re.compile(
+        r'(<string\s+name="(\w+)"[^>]*>[\s\S]*?</string>)',
+        re.MULTILINE,
+    )
+    for m in pattern.finditer(xml_content):
+        name = m.group(2)
+        if name not in ids:
+            continue
+        block = m.group(1)
+        lineno = offset_to_lineno(m.start())
+        matched_lines.append(f"[line {lineno}] {block}")
 
     if not matched_lines:
-        print("[WARN] allowed_ids에 해당하는 string 항목을 찾지 못했습니다.")
+        print("[WARN] 수집된 ID에 해당하는 string 항목을 찾지 못했습니다.")
     else:
         print(f"[INFO] 필터링 후 LLM에 전달할 string 항목 수: {len(matched_lines)}개")
 
@@ -1122,13 +1315,13 @@ Constraints:
                     print("[INFO] 폴백: strings.xml 참조 기반으로 화면 파일을 자동 탐색합니다.")
                     screen_file = _find_screen_file_for_strings_xml(policy_content, project_root)
 
-                # screen_file 기반 필터링 
+                # screen_file 기반 필터링
                 if screen_file and os.path.exists(screen_file):
-                    used_ids = extract_string_ids_from_screen(screen_file)
-                    if used_ids:
-                        file_content = filter_strings_xml_by_ids(policy_content, used_ids)
-                    else:
-                        print("[WARN] string ID 추출 실패 → 전체 파일로 폴백합니다.")
+                    file_content = extract_filtered_strings_from_screen(
+                        screen_file, policy_content, project_root
+                    )
+                    if not file_content:
+                        print("[WARN] 필터링 결과가 없습니다 → 전체 파일로 폴백합니다.")
                         with open(policy_content, "r", encoding="utf-8") as f:
                             file_content = f.read()
                 else:
@@ -1146,6 +1339,7 @@ Constraints:
     
         for name, p in prompts.items():
             prompt = p.format(content_text=file_content)
+            print(prompt)
             policy_content_request_and_inject(model, prompt, project_root, policy_content, inject_dir)
 
 
@@ -1185,6 +1379,7 @@ Constraints:
 
         for name, p in prompts.items():
             prompt = p.format(content_text=file_content)
+            print(prompt)
             policy_content_request_and_inject(
                 model,
                 prompt,
