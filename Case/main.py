@@ -89,7 +89,7 @@ model = genai.GenerativeModel(f"models/{model_name}")
 
 date_str = datetime.now().strftime("%Y%m%d-%H%M%S")
 
-out_path = Path(f"./Case/{model_name}_{date_str}_app consent.xlsx")
+out_path = Path(f"./Case/output/{model_name}_{date_str}_app consent.xlsx")
 
 llm_request_with_links(
     enforcement_statics_df, 

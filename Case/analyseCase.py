@@ -343,7 +343,7 @@ def run_article_analysis(
     mode: str,
     include_sector,
 ):
-    out_dir  = Path("./Case"); out_dir.mkdir(parents=True, exist_ok=True)
+    out_dir  = Path("./Case/output"); out_dir.mkdir(parents=True, exist_ok=True)
 
     art_col = "Quoted Art."
 
