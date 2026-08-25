@@ -1,32 +1,36 @@
-"""
-Enforcement Tracker: 국가 필터 활성화 → 메인 목록 스크린샷(선택) → ETid 수집 → CSV 저장
-(상세 페이지 크롤/통계 없음, 최소 기능)
-"""
 import re
 import csv
 import json
 import time
+import random
 from typing import Optional
 from urllib.parse import urljoin
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
+import requests
+from bs4 import BeautifulSoup
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.chrome.options import Options as ChromeOptions
-from selenium.webdriver.support.ui import WebDriverWait
-from selenium.webdriver.support import expected_conditions as EC
+from selenium.webdriver.support.ui import WebDriverWait, Select
+
 
 BASE = "https://www.enforcementtracker.com/"
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                  "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+}
+
 
 # -----------------------------------------
-# 함수: take_screenshot
-# 기능: 현재까지 브라우저에 렌더링된 화면을 PNG로 저장
+# Save screenshots of rendered pages to verify crawling results
 # -----------------------------------------
 def take_screenshot(driver, path: str, full_page: bool = True) -> None:
     try:
         if full_page:
             total_width = driver.execute_script("return document.body.scrollWidth")
             total_height = driver.execute_script("return Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)")
-            # 크기 제한
+            
             total_width = min(total_width or 1280, 4000)
             total_height = min(total_height or 2000, 12000)
             driver.set_window_size(total_width, total_height)
@@ -35,83 +39,177 @@ def take_screenshot(driver, path: str, full_page: bool = True) -> None:
         print(f"[WARN] Screenshot failed: {e}")
 
 # -----------------------------------------
-# 함수: extract_cases_from_page
-# 기능: 현재 페이지의 표(<table>)에서 각 행(row)을 파싱하여
-#       ETid, Country, Date of Decision, Fine, Quoted Art. 등을 수집
+# Extract GDPR enforcement cases from a page table
 # -----------------------------------------
 def extract_cases_from_page(driver) -> list:
     rows_data = []
 
-    tbodys = driver.find_element(By.CSS_SELECTOR, "#penalties > tbody")
-    trs = tbodys.find_elements(By.CSS_SELECTOR, "tr")
-    # print(f"[INFO] 현재 페이지에서 {len(trs)}개의 <tr> 행을 발견했습니다.")
+    table = driver.find_element(By.CSS_SELECTOR, "table")
+    trs = table.find_elements(By.CSS_SELECTOR, "tbody tr")
 
     for i, tr in enumerate(trs, start=1):
+        # No results found after filtering(<-"No fines match your filters.")
+        row_text = (tr.get_attribute("textContent") or "").strip()
+        if "No fines match" in row_text:
+            continue
+
         try:
-            # Sector 탐색
-            sector_elem = tr.find_element(By.CSS_SELECTOR, "td:nth-child(8)")
-            sector = (sector_elem.get_attribute("textContent") or "").strip()
-            # print(sector)
-
-            '''
-            # 원하는 Sector만 필터링
-            # 현재 코드는 Media, Telecoms and Broadcasting 분야만 필터링
-            if sector != "Media, Telecoms and Broadcasting":
+            etid_link = tr.find_element(By.CSS_SELECTOR, "td:nth-child(1) a")
+            etid_text = (etid_link.get_attribute("textContent") or "").strip()  
+            etid_match = re.search(r"ETid-(\d+)", etid_text)
+            if not etid_match:
                 continue
-            '''
+            etid = int(etid_match.group(1))
 
-            # 각 열을 명시적으로 지정
-            etid_elem = tr.find_element(By.CSS_SELECTOR, f"td.sorting_1 > a")
-            country_elem = tr.find_element(By.CSS_SELECTOR, f"td:nth-child(3)")
-            date_elem = tr.find_element(By.CSS_SELECTOR, f"td:nth-child(5)")
-            fine_elem = tr.find_element(By.CSS_SELECTOR, f"td:nth-child(6)")
-            quoted_elem = tr.find_element(By.CSS_SELECTOR, f"td:nth-child(9)")
+            country_elem = tr.find_element(By.CSS_SELECTOR, "td:nth-child(2) span")
+            country = (country_elem.get_attribute("textContent") or "").strip()
 
-            links = tr.find_elements(By.CSS_SELECTOR, f"td:nth-child(12) > a")
-            hrefs = []
-            for a in links:
-                href = a.get_attribute("href")
-                if href:
-                    hrefs.append(href)
+            authority = (tr.find_element(By.CSS_SELECTOR, "td:nth-child(3)").get_attribute("textContent") or "").strip()
+            date = (tr.find_element(By.CSS_SELECTOR, "td:nth-child(4)").get_attribute("textContent") or "").strip()
 
-            # 값 추출
-            etid_href = etid_elem.get_attribute("href")
-            etid_match = re.search(r"/ETid-(\d+)", etid_href or "")
-            etid = int(etid_match.group(1)) if etid_match else None
-
-            country = (country_elem.text or "").strip().replace('"', '')
-            date = (date_elem.text or "").strip()
-            fine_raw = (fine_elem.text or "").strip()
+            fine_raw = (tr.find_element(By.CSS_SELECTOR, "td:nth-child(5)").get_attribute("textContent") or "").strip()
             fine_digits = re.sub(r"[^\d]", "", fine_raw)
             fine_int = int(fine_digits) if fine_digits else None
-            quoted = (quoted_elem.text or "").strip()
+
+            controller = (tr.find_element(By.CSS_SELECTOR, "td:nth-child(6)").get_attribute("textContent") or "").strip()
+            sector = (tr.find_element(By.CSS_SELECTOR, "td:nth-child(7)").get_attribute("textContent") or "").strip()
+            quoted = (tr.find_element(By.CSS_SELECTOR, "td:nth-child(8)").get_attribute("textContent") or "").strip()
 
             rows_data.append({
                 "ETid": etid,
                 "Country": country,
+                "Authority": authority,
                 "Date of Decision": date,
                 "Fine (€) (raw)": fine_raw,
                 "Fine (€) (int)": fine_int,
+                "Controller/Processor": controller,
                 "Quoted Art.": quoted,
-                "Source": hrefs,
+                "Source": [],       # by enrich_cases_with_original_sources()
                 "Sector": sector,
             })
 
-        except Exception as e:
-            #print(f"[WARN] {i}번째 행 파싱 중 오류 발생: {e}")
-            print(f"[WARN] {i}번째 행 파싱 중 오류 발생")
+        except Exception:
+            print(f"[WARN] Failed to parse row {i}")
 
     return rows_data
 
 # -----------------------------------------
-# 함수: collect_cases_for_country
-# 기능: Selenium으로 사이트를 열고 국가 필터를 활성화한 뒤
-#       (옵션) 스크린샷 저장 → 모든 페이지에서 ETid 수집하여 반환
+# Fetch original source links from an ETid detail page
+# -----------------------------------------
+def fetch_original_source_links(detail_url: str, session: requests.Session, timeout: int = 15) -> list:
+    try:
+        resp = session.get(detail_url, headers=HEADERS, timeout=timeout)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "html.parser")
+        links = soup.find_all("a", class_="et-source-link")
+        hrefs = [a.get("href") for a in links if a.get("href")]
+        return hrefs
+    except Exception as e:
+        print(f"[WARN] Failed to fetch original source links ({detail_url}): {e}")
+        return []
+
+# -----------------------------------------
+# Add original source links to collected cases
+# -----------------------------------------
+def enrich_cases_with_original_sources(cases: list, max_workers: int = 5) -> list:
+    if not cases:
+        return cases
+
+    session = requests.Session()
+    total = len(cases)
+    print(f"[INFO] Starting original source collection from {total} detail pages (concurrent workers: {max_workers})")
+
+    def _job(case):
+        time.sleep(random.uniform(0.05, 0.2))
+        detail_url = urljoin(BASE, f"/ETid-{case['ETid']}")
+        links = fetch_original_source_links(detail_url, session)
+        return case, links
+
+    done = 0
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = [executor.submit(_job, c) for c in cases]
+        for future in as_completed(futures):
+            case, links = future.result()
+            case["Source"] = links
+            done += 1
+            if done % 100 == 0 or done == total:
+                print(f"[INFO] Original source collection progress: {done}/{total}")
+
+    session.close()
+    return cases
+
+# -----------------------------------------
+# Select a country from the Country dropdown
+# -----------------------------------------
+def select_country(driver, country_name: str) -> bool:
+    try:
+        select_el = driver.find_element(
+            By.XPATH, "//label[.//span[normalize-space(text())='Country']]/select"
+        )
+        Select(select_el).select_by_value(country_name.strip().upper())
+        return True
+    except Exception as e:
+        print(f"[WARN] Failed to select country ('{country_name}'): {e}")
+        return False
+
+# -----------------------------------------
+# Extract and log the match count from the filter bar
+# -----------------------------------------
+def log_match_count(driver) -> None:
+    try:
+        body_text = driver.find_element(By.TAG_NAME, "body").text
+        m = re.search(r"([\d,]+)\s+of\s+([\d,]+)\s+fines match", body_text)
+        if m:
+            print(f"[INFO] Filter result: {m.group(1)} of {m.group(2)} fines match")
+    except Exception as e:
+        print(f"[WARN] Failed log_match_count : {e}")
+
+# -----------------------------------------
+# Click the "Load more" button until all rows are loaded
+# -----------------------------------------
+def click_load_more_until_done(driver, stall_limit: int = 3) -> None:
+    prev_row_count = -1
+    stall_count = 0
+
+    while True:
+        try:
+            btn = driver.find_element(By.XPATH, "//button[contains(., 'Load more')]")
+        except Exception:
+            break  # Button element not found
+
+        if not btn.is_displayed():
+            break   # x-show="hasMore" is false → no more rows to load
+
+        driver.execute_script("arguments[0].click();", btn)
+        time.sleep(0.3)  # Wait for page load
+
+        current_row_count = len(driver.find_elements(By.CSS_SELECTOR, "table tbody tr"))
+        if current_row_count <= prev_row_count:
+            stall_count += 1
+            if stall_count >= stall_limit:
+                print(
+                    f"[WARN] Stopped because the row count did not increase "
+                    f"after {stall_limit} consecutive 'Load more' clicks "
+                    f"(current rows: {current_row_count})"
+                )
+                break
+        else:
+            stall_count = 0
+        prev_row_count = current_row_count
+
+
+
+
+
+# -----------------------------------------
+# 1. Apply country filter + Save screenshot if enabled
+# 2. Load all cases 
+# 3. Extract case information
 # -----------------------------------------
 def collect_cases_for_country(country_id: str, 
                               screenshot_path: Optional[str] = None,
                               search_query: str = ""):
-    country_id = country_id.strip().upper()
+    country_id = (country_id or "").strip()
     all_cases = []
 
     chrome_opts = ChromeOptions()
@@ -123,89 +221,60 @@ def collect_cases_for_country(country_id: str,
     try:
         driver.get(BASE)
 
-        # 국기 앵커 로드 대기
-        wait.until(EC.presence_of_all_elements_located((By.CSS_SELECTOR, "a.country_selector")))
+        # Wait initial table rendering
+        wait.until(lambda d: len(d.find_elements(By.CSS_SELECTOR, "table tbody tr td a")) > 0
+                              or "No fines match" in d.page_source)
 
-        # (방법1) JS 함수 직접 호출
-        try:
-            driver.execute_script(f"if (window.draw_Countries) draw_Countries('{country_id}');")
-        except Exception:
-            pass
-        # (방법2) 클릭을 통한 필터 적용 (방법1 실패 대비)
-        try:
-            elem = driver.find_element(By.XPATH, f"//a[@class='country_selector' and @id='{country_id}']")
-            driver.execute_script("arguments[0].click();", elem)
-        except Exception:
-            elems = driver.find_elements(By.CSS_SELECTOR, "a.country_selector")
-            match = next((e for e in elems if (e.get_attribute('id') or '').strip().upper() == country_id), None)
-            if not match:
-                raise RuntimeError(f"국가 id='{country_id}' 버튼을 찾지 못했습니다.")
-            driver.execute_script("arguments[0].click();", match)
+        # Apply country filter
+        if country_id.lower() not in ("", "all_countries", "all"):
+            select_country(driver, country_id)
+            time.sleep(0.3)
 
-        # 첫 데이터 로드 대기
-        wait.until(lambda d: any("ETid-" in (a.get_attribute("href") or "") for a in d.find_elements(By.TAG_NAME, "a")))
+        # Enter search query 
+        if search_query:
+            search_box = driver.find_element(
+                By.CSS_SELECTOR, "input[type='search']"
+            )
+            search_box.clear()
+            search_box.send_keys(search_query)
+            time.sleep(0.5)
 
-        # Search 박스에 "app" 입력
-        search_box = driver.find_element(
-            By.CSS_SELECTOR, "#penalties_filter input[type='search']"
-        )
-        search_box.clear()
-        search_box.send_keys(search_query)
+        # Check the number of matched cases after applying filters
+        log_match_count(driver)
 
-        # 테이블이 필터링될 시간을 조금 기다림
-        time.sleep(2)
-
-        # ---- 스크린샷 옵션 활성화 시 저장(필터가 적용된 상태) ----
         if screenshot_path:
             take_screenshot(driver, screenshot_path, full_page=True)
             print(f"[INFO] Screenshot saved: {screenshot_path}")
 
-        # 페이지 순회 시작
-        page_num = 1
-        while True:
-            page_cases = extract_cases_from_page(driver)
-            '''
-            if not page_cases:
-                print(f"[PAGE {page_num}] No rows found.")
-                break
-            '''
-            all_cases.extend(page_cases)
-            print(f"[PAGE {page_num}] {len(page_cases)} rows collected (Total: {len(all_cases)})")
+        # Click "Load more" until all filtered results are loaded
+        click_load_more_until_done(driver)
 
-            # NEXT 버튼 찾기
-            try:
-                next_btn = driver.find_element(By.XPATH, "//a[contains(text(),'Next') and not(contains(@class,'disabled'))]")
-            except:
-                print("[INFO] 마지막 페이지 도달")
-                break
-
-            driver.execute_script("arguments[0].click();", next_btn)
-            page_num += 1
-
-            wait.until(lambda d: any("ETid-" in (a.get_attribute("href") or "") for a in d.find_elements(By.TAG_NAME, "a")))
+        all_cases = extract_cases_from_page(driver)
 
     finally:
         driver.quit()
 
+    # Collect original source links from static detail pages
+    if all_cases:
+        all_cases = enrich_cases_with_original_sources(all_cases)
+
     print(f"[DONE] {len(all_cases)} rows collected for {country_id}")
     return all_cases
 
-# -----------------------------------------
-# 함수: write_cases_to_csv
-# 기능: 수집한 처벌 사례를 CSV로 저장
-# -----------------------------------------
+
+
+
+
 def write_cases_to_csv(out_name, cases, include_sector=False):
-    cols = ["ETid", "Country", "Date of Decision", "Fine", "Quoted Art.", "Source"]
-    
+    cols = ["ETid", "Country", "Authority", "Date of Decision", "Fine", "Controller/Processor", "Quoted Art.", "Source"]
     if include_sector:
-        cols.insert(-1, "Sector")
+        cols.append("Sector")
 
     with open(out_name, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=cols)
         w.writeheader()
 
         for row in cases:
-            # Source(링크) 전처리
             links = row.get("Source", [])
             if isinstance(links, list):
                 links_str = json.dumps(links, ensure_ascii=False)
@@ -215,8 +284,10 @@ def write_cases_to_csv(out_name, cases, include_sector=False):
             row_dict = {
                 "ETid": row.get("ETid", ""),
                 "Country": row.get("Country", ""),
+                "Authority": row.get("Authority", ""),
                 "Date of Decision": row.get("Date of Decision", ""),
                 "Fine": row.get("Fine (€) (raw)", ""),
+                "Controller/Processor": row.get("Controller/Processor", ""),
                 "Quoted Art.": row.get("Quoted Art.", ""),
                 "Source": links_str,
             }

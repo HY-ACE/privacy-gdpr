@@ -17,13 +17,14 @@ HEADERS = {
 SEARCH_URL = "https://api.github.com/search/repositories"
 REPO_URL = "https://api.github.com/repos"
 
-# 타겟 앱 생성 일자 설정 
-START_YEAR = 2026
+# Set the target app creation date(created_at)
+START_YEAR = 2021
 START_MONTH = 1
 END_YEAR = 2026
 END_MONTH = 3
 
-stop_requested = False
+LANGUAGE = "java"
+
 
 def generate_months(start_y, start_m, end_y, end_m):
     months = []
@@ -36,13 +37,12 @@ def generate_months(start_y, start_m, end_y, end_m):
             y += 1
     return months
 
-
 def search_repos(year_month, pages=10):
     repos = set()
 
     for page in range(1, pages + 1):
         params = {
-            "q": f"pushed:{year_month} topic:android language:java",
+            "q": f"pushed:{year_month} topic:android language:{LANGUAGE}",
             "per_page": 100,
             "page": page
         }
@@ -63,7 +63,7 @@ def search_repos(year_month, pages=10):
             repos.add(repo["full_name"])
 
         print(f"[search] {year_month} page {page} ({len(repos)})")
-        time.sleep(2)  # Search API rate-limit 방어
+        time.sleep(2)  
 
     return repos
 
@@ -96,7 +96,7 @@ def has_policy_html(repo):
         if resp.status_code not in (404, 403):
             print(f"  ⚠ Unexpected status {resp.status_code} for {repo}/{path}")
 
-        time.sleep(0.5)  # contents API 보호
+        time.sleep(0.5) 
 
     return False
 
@@ -114,11 +114,11 @@ def save_month_result(filename, month, repos):
 
 
 def main():
-    # 실행 시작 시 파일명 고정
     run_ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    output_file = f"android_java_policy_repos_{run_ts}.txt"
+    output_file = f"./Injection/output/{LANGUAGE}_policy_repos_{run_ts}.txt"
 
-    # 실행 메타 정보
+    os.makedirs(os.path.dirname(output_file), exist_ok=True)
+
     with open(output_file, "a", encoding="utf-8") as f:
         f.write(f"# Run started at {datetime.now().isoformat()}\n\n")
 
@@ -152,7 +152,7 @@ def main():
                 except Exception as e:
                     tqdm.write(f" ⚠ Error {repo}: {e}")
 
-            # 월별 중간 저장
+            # Perform an intermediate save each month
             save_month_result(output_file, ym,matched_this_month)
             print(f"[SAVE] Saved {len(matched_this_month)} repos for {ym}")
 

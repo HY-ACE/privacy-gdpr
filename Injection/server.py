@@ -4,8 +4,8 @@ import atexit
 from policyInjection import PolicyHTTPServer
 
 if len(sys.argv) < 2:
-    print("사용법: python serve.py <inject_dir 경로>")
-    print("예시:   python serve.py ./injection_20260412_153000")
+    print("사용법: python ./Injection/server.py <inject_dir 경로>")
+    print("예시:   python ./Injection/server.py ./injection_20260412_153000")
     sys.exit(1)
 
 inject_dir = sys.argv[1]
