@@ -16,7 +16,7 @@ from crawlEnforcement import collect_cases_for_country, write_cases_to_csv
 # Step 0. Set Crawling and Statistical Conditions
 # -----------------------------------------
 model_name = "gemini-2.5-flash"
-search_query = "app"
+search_query = ""
 sector = False  
 random_opt = True
 random_link = 10
