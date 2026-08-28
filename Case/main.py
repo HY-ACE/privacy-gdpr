@@ -53,13 +53,15 @@ if len(enforcement_cases) == 0:
     sys.exit("[EXIT] No matching cases found")
 else:
     out_name = f"{args.country.strip().upper().replace(' ', '_')}_{search_query}.csv"
-    write_cases_to_csv(out_name, cases=enforcement_cases, include_sector=sector)
+    out_path = f"./Case/output/{out_name}"
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    write_cases_to_csv(out_path, cases=enforcement_cases, include_sector=sector)
 
 
 # -----------------------------------------
 # Step 2. Statistics by article
 # -----------------------------------------
-df = read_csv_with_encodings(out_name)
+df = read_csv_with_encodings(out_path)
 
 print("\nSelect an aggregation mode:")
 print("1) GDPR article")
