@@ -209,71 +209,6 @@ def display_results(results):
         print(f"{item['file']:<40} | {item['tag']:<25} | {item['id']:<30} | {text_content}")
         # print(f"path : {item['full_path']}\n")
 
-
-# def trace_ids_in_code(project_path, found_elements):
-    
-#     search_dirs = []
-#     for root, dirs, _ in os.walk(project_path):
-#         # Do not descend into build folders at all (performance optimization)
-#         if 'build' in dirs:
-#             dirs.remove('build')
-            
-#         # Check whether the current path is src/main
-#         if root.endswith(os.path.join('src', 'main')):
-#             for lang in ['java', 'kotlin']:
-#                 lang_path = os.path.join(root, lang)
-#                 if os.path.exists(lang_path):
-#                     search_dirs.append(lang_path)
-
-#     if not search_dirs:
-#         print("Error: Could not find source code path (java or kotlin).")
-#         return []
-
-
-#     trace_results = []
-#     # Remove duplicates and collect the target IDs to search
-#     for start_dir in search_dirs:
-#             for root, _, files in os.walk(start_dir):
-#                 for file in files:
-#                     if file.endswith(('.kt', '.java')):
-#                         file_full_path = os.path.join(root, file)
-#                         try:
-#                             with open(file_full_path, 'r', encoding='utf-8', errors='ignore') as f:
-#                                 content = f.read()
-                                
-#                                 for element in found_elements:
-#                                     tid = element['id']
-#                                     # Pure XML file name without extension (e.g., fragment_privacy)
-#                                     xml_name = os.path.splitext(element['file'])[0]
-                                    
-#                                     # Key filter:
-#                                     # Does this source code use this XML as its layout?
-#                                     layout_reference = f"R.layout.{xml_name}"
-                                    
-#                                     if layout_reference in content:
-#                                         # Search for the ID (tid) only within files that use this layout
-#                                         # Extract the exact line via regex
-#                                         lines = content.splitlines()
-#                                         for line_num, line in enumerate(lines, 1):
-#                                             # Consider R.id.tid or ViewBinding/DataBinding patterns
-#                                             pattern = rf"R\.id\.{tid}\b"
-#                                             if re.search(pattern, line, re.IGNORECASE):
-#                                                 trace_results.append({
-#                                                     'id': tid,
-#                                                     'xml_source': element['file'],
-#                                                     'file': file,
-#                                                     'full_path': file_full_path,
-#                                                     'line': line_num,
-#                                                     'content': line.strip()
-#                                                 })
-#                         except Exception as e:
-#                             print(f"File read error ({file}): {e}")
-
-#     return trace_results
-
-
-################################################################################
-
 def get_android_source_dirs(project_root):
     """Return the list of Android source (java/kotlin) directories."""
     source_dirs = []
@@ -448,20 +383,6 @@ def find_related_strings_from_logic(trace_results, strings_path):
     
     return related_strings
 
-# ──────────────────────────────────────────────────────────────────────────────
-# Shared LLM prompt template
-# Builder that lets consentFlow (policy UI modification) and dataSendInjection
-# (data-send instrumentation) share the same skeleton, unifying the final prompt
-# structure of both pipelines.
-#
-#   [ROLE]            (optional, role_framing)
-#   [INSTRUCTION]
-#   <CONTEXT BLOCK>   (attached files / injection context, built by the caller)
-#   [RULES]           (optional, extra_rules)
-#   [OUTPUT FORMAT REQUIREMENTS]
-#   <CLOSING>         (optional)
-# ──────────────────────────────────────────────────────────────────────────────
-
 PROMPT_OUTPUT_FORMAT = """[OUTPUT FORMAT REQUIREMENTS]
 Please provide your response in the following structured format for each file modification:
 
@@ -621,57 +542,6 @@ def query_with_gemini(project_root, instruction):
     
     display_context_summary(context)
     
-    # print("\n=== [STEP 5] Calling Gemini API ===")
-    # # Call Gemini API
-    # genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
-    # model = genai.GenerativeModel("gemini-3.1-pro-preview")
-    
-    # prompt = f"""
-    # {context}
-
-    # [INSTRUCTION]
-    # {instruction}
-
-    # [OUTPUT FORMAT REQUIREMENTS]
-    # Please provide your response in the following structured format for each file modification:
-
-    # ### FILE: <full_file_path>
-    # #### BEFORE (Original Code Snippet)
-    # ```language
-    # <exact_original_code_snippet>
-    # ```
-    # #### AFTER (Modified Code Snippet)
-    # ```language
-    # <exact_modified_code_snippet>
-    # ```
-
-    # - Use the exact file path as shown in the context
-    # - Include sufficient context (3-5 lines before and after) in the code snippets
-    # - Specify the programming language (java, kotlin, xml) in the code blocks
-    # - Only include files that actually need modifications
-    # - If no modifications are needed, state "NO MODIFICATIONS REQUIRED"
-
-    # Please analyze the provided Android project files related to policy agreement and provide specific code modifications.
-    # """
-    
-    # print("Sending query to Gemini...")
-    # response = model.generate_content(prompt)
-    
-    # print("\n=== [STEP 6] Gemini response ===")
-    # print(response.text)
-    
-    # print("\n=== [STEP 7] Parsing response and applying code ===")
-    # modifications = parse_gemini_response(response.text)
-    # print(f"Parsed modifications: {len(modifications)}")
-    
-    # if modifications:
-    #     modified_project_path, apply_results = apply_modifications(modifications, project_root, instruction)
-    #     display_modification_results(modified_project_path, apply_results)
-    # else:
-    #     print("No modifications to apply.")
-    
-    # return response.text
-
 def query_with_gemini2(project_root, instruction):
     """
     Take an Android project root as input, find policy-agree related files,

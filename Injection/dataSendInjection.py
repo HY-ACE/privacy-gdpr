@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 import consentFlow
 import dataSendFlow
 
-DEFAULT_SERVER_URL = "https://acelab.requestcatcher.com/"
+DEFAULT_SERVER_URL = "https://example.com/"
 MODEL_NAME = "gemini-3.1-pro-preview"
 TOTAL_STEPS = 5
 

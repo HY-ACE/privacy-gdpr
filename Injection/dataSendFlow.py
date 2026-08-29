@@ -739,13 +739,3 @@ def display_scan_results(scan_results):
     print(f"Total target files: {total}")
     print("=" * 100)
 
-
-# if __name__ == "__main__":
-#     import sys
-
-#     if len(sys.argv) < 2:
-#         print("Usage: python dataSendFlow.py <project_path>")
-#         sys.exit(1)
-#     root = sys.argv[1]
-#     results = run_data_send_scan(root)
-#     display_scan_results(results)

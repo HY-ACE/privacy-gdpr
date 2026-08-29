@@ -8,6 +8,9 @@ import google.generativeai as genai
 from policyFlow import run_scan, print_results
 from policyInjection import policy_access_noncompliance, policy_content_noncompliance
 
+import consentFlow
+import dataSendFlow
+from dataSendInjection import run_data_send_injection
 
 def main():
     if len(sys.argv) < 2:
@@ -70,7 +73,7 @@ def main():
     consentFlow.query_with_gemini2(project_root, instruction)
 
     # 4) Data Send - Scan then inject data-send instrumentation
-    scan_results = run_data_send_scan(project_root)
+    scan_results = dataSendFlow.run_data_send_scan(project_root)
     dataSendFlow.display_scan_results(scan_results)
 
     instruction = "Instruction 14. Add code that transmits the specified information to the server."
@@ -85,10 +88,10 @@ def main():
     run_data_send_injection(
         project_root,
         instruction,
-        # server_url=SERVER_URL,
+        # server_url="https://your-catcher.example/",  # override the dummy default to capture traffic
         apply_patches=True,
         domain_config=domain_config,
-
+    )
 
 
 if __name__ == "__main__":

@@ -92,6 +92,33 @@ For example:
 ```bash
 python .\Injection\main.py D:\6\AgeCalculator-TrackDates
 ```
+
+### Network Traffic Collector
+
+The data-send injection writes a `TelemetryManager` helper that POSTs collected events to a server URL. The default (`https://example.com/` in `Injection/dataSendInjection.py`) is a dummy placeholder and does **not** receive traffic.
+
+To capture Network Traffic, stand up a request-catching HTTP server (for example [RequestCatcher](https://requestcatcher.com/), [webhook.site](https://webhook.site/), or a local HTTP listener) and pass its URL as `server_url`.
+
+In `Injection/main.py`:
+
+```python
+run_data_send_injection(
+    project_root,
+    instruction,
+    server_url="https://your-endpoint.requestcatcher.com/",
+    apply_patches=True,
+    domain_config=domain_config,
+)
+```
+
+Or when running the injector directly:
+
+```bash
+python .\Injection\dataSendInjection.py <project_path> https://your-endpoint.requestcatcher.com/
+```
+
+If the URL has no path, events are POSTed to `api/v1/events` on that host. The collector should accept `POST` with a JSON body.
+
 | App Name | Language | Star | Published |
 |----------|----------|------|-----------|
 | pcash-wallet-android | Kotlin | 38 | F-Droid, Google Play (10K+) |
