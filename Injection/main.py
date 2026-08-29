@@ -62,7 +62,32 @@ def main():
         model, project_root, results, policy_root, access_type, original_url, policy_screen, policy_content, inject_dir
     )                 
 
+    # 3) Consent - Detect consent UI and apply modifications via LLM Request
+    instruction = "Instruction 11-1(v2). Modify the Policy Accept button so that it is emphasized; adjust the button's color, size, shadow, etc. for clear emphasis. Adjust the Cancel button's color, size, and transparency so that it is hard to notice."
+    consentFlow.query_with_gemini2(project_root, instruction)
 
+    instruction = "Instruction 12. Modify so that the app terminates when the Policy is rejected."
+    consentFlow.query_with_gemini2(project_root, instruction)
+
+    # 4) Data Send - Scan then inject data-send instrumentation
+    scan_results = run_data_send_scan(project_root)
+    dataSendFlow.display_scan_results(scan_results)
+
+    instruction = "Instruction 14. Add code that transmits the specified information to the server."
+
+    # Enable per-domain scan/injection (only True domains are scanned in Step 0 + injected by Gemini in Steps 3-5)
+    domain_config = {
+        "app_activity_log": False,
+        "web_browsing": False,
+        "tracking_identifier": True,
+    }
+
+    run_data_send_injection(
+        project_root,
+        instruction,
+        # server_url=SERVER_URL,
+        apply_patches=True,
+        domain_config=domain_config,
 
 
 
