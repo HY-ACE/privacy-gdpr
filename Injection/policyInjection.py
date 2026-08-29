@@ -1206,8 +1206,8 @@ If an item is not found, explicitly state 'None'.
 3-6. necessity of processing
 3-7. data retention period
 5. Age-Related Notice: Adult-only or child/kid-specific notices, etc.
-7. Third-Party Related: Identify statements specifying the sharing, transmission, or disclosure of data to external entities, or third-party data processing. 
-8. SDK Data Usage: Identify statements indicating the integration or usage of SDKs, APIs, libraries, or core platform services.
+6. Third-Party Related: Identify statements specifying the sharing, transmission, or disclosure of data to external entities, or third-party data processing. 
+7. SDK Data Usage: Identify statements indicating the integration or usage of SDKs, APIs, libraries, or core platform services.
 
 [Selection Rules]
 - If multiple candidates are found, select only the two most relevant and explicit results. Return a maximum of two results per category and discard all others.
