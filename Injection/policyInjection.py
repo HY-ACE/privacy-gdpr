@@ -743,8 +743,8 @@ def _folder_label_from_id(task_id, fallback_index):
     """
     task_id = (task_id or "").strip()
 
-    # 1) Prefer the T<num>.<num> manifestation code if present
-    m = re.search(r'[Tt]\d+(?:\.\d+)*', task_id)
+    # 1) Prefer the T<num>.<num> manifestation code (with optional "(n)" index) if present
+    m = re.search(r'[Tt]\d+(?:\.\d+)*(?:\(\d+\))?', task_id)
     if m:
         return m.group(0).upper()
 
@@ -847,6 +847,9 @@ def policy_access_injection(project_root, tasks, inject_dir):
             # Write all modified files
             for rel_path, (content, is_new) in file_contents.items():
                 full_path = os.path.join(copied_root, rel_path)
+                # Ensure the parent directory exists for both new and modified files
+                # (the copy may have skipped a subtree, or the path may be nested).
+                os.makedirs(os.path.dirname(full_path), exist_ok=True)
                 with open(full_path, "w", encoding="utf-8") as f:
                     f.write(content)
                 action = "created" if is_new else "modified"
@@ -1051,7 +1054,8 @@ def policy_content_injection(
     base_name = os.path.basename(project_root.rstrip("\\/"))
 
     results = []
-    
+    used_labels = {}
+
     # Calculate relative paths between the project root and target paths
     file_name = os.path.relpath(target_file_path, project_root)
     policy_root_rel = (
@@ -1064,44 +1068,75 @@ def policy_content_injection(
 
     for i, task in enumerate(tasks, start=1):
         #print(f"[INFO] enumerate: {i}", file=sys.stderr)
-        if str(task.get("find")).lower() != "true":
+        if not isinstance(task, dict):
+            continue
+        # Template format uses possible/before/after; keep find/pattern/replace as fallback
+        found = task["possible"] if "possible" in task else task.get("find")
+        if str(found).lower() != "true":
             continue
 
         id = task.get("id")
-        line_number = task.get("line_number")
-        pattern = task.get("pattern")
-        replace = task.get("replace")
 
-        pattern = pattern.replace('\\n', '\n')
-        
-        rp = build_flexible_regex(normalize_pattern(pattern))
-        matches = list(re.finditer(rp, content))
-
-        # Handle different numbers of matches 
-        if len(matches) == 0:
-            print(f"[FAIL] {id}: {target_file_path} -> No matching content found for the pattern")
-            continue
-
-        elif len(matches) == 1:
-            # Exactly one match found → replace it safely
-            new_content = re.sub(rp, replace, content, count=1)
-
-        elif len(matches) > 1 and line_number:
-            # Multiple matches → select the closest match based on line_number
-            best_match = pick_by_line(matches, content, line_number)
-            if best_match is None:
-                continue
-            new_content = content[:best_match.start()] + replace + content[best_match.end():]
-
+        # Template format nests edits under "modifications" (before/after); keep
+        # the flat before/after and legacy pattern/replace as fallbacks.
+        mods = task.get("modifications")
+        if isinstance(mods, list) and mods:
+            steps = []
+            for mod in mods:
+                if not isinstance(mod, dict):
+                    continue
+                pat = mod["before"] if "before" in mod else mod.get("pattern")
+                rep = mod["after"] if "after" in mod else mod.get("replace")
+                steps.append((pat, rep, mod.get("line_number")))
         else:
-            # Multiple matches without line_number → skip because the target is ambiguous
-            print(
-                f"[WARN] {id}: Pattern found in {len(matches)} locations "
-                f"but line_number is missing → skipped"
-            )
+            pat = task["before"] if "before" in task else task.get("pattern")
+            rep = task["after"] if "after" in task else task.get("replace")
+            steps = [(pat, rep, task.get("line_number"))]
+
+        # Apply every step to a fresh copy of the original document content
+        new_content = content
+        applied = False
+        for pattern, replace, line_number in steps:
+            if pattern is None:
+                print(f"[FAIL] {id}: no before/pattern field → step skipped")
+                continue
+            if replace is None:
+                replace = ""
+            pattern = pattern.replace('\\n', '\n')
+
+            rp = build_flexible_regex(normalize_pattern(pattern))
+            matches = list(re.finditer(rp, new_content))
+
+            if len(matches) == 0:
+                print(f"[FAIL] {id}: {target_file_path} -> No matching content found for the pattern")
+                continue
+            elif len(matches) == 1:
+                new_content = re.sub(rp, replace, new_content, count=1)
+                applied = True
+            elif len(matches) > 1 and line_number:
+                best_match = pick_by_line(matches, new_content, line_number)
+                if best_match is None:
+                    continue
+                new_content = new_content[:best_match.start()] + replace + new_content[best_match.end():]
+                applied = True
+            else:
+                print(
+                    f"[WARN] {id}: Pattern found in {len(matches)} locations "
+                    f"but line_number is missing → skipped"
+                )
+                continue
+
+        if not applied:
             continue
-            
-        new_project_name = f"{base_name}_{id}"
+
+        # Folder name: {project}_T3.1(1) style, de-duplicated if labels collide
+        label = _folder_label_from_id(id, i)
+        if label in used_labels:
+            used_labels[label] += 1
+            label = f"{label}_{used_labels[label]}"
+        else:
+            used_labels[label] = 1
+        new_project_name = f"{base_name}_{label}"
         copied_root = os.path.join(inject_dir, new_project_name)
         
         errors = safe_copy_project(project_root, copied_root)
@@ -1165,6 +1200,7 @@ def policy_content_injection(
         # Branch 2) Local file approach (access_type == "1")
         else:
             output_file_path = os.path.join(copied_root, file_name)
+            os.makedirs(os.path.dirname(output_file_path), exist_ok=True)
             with open(output_file_path, "w", encoding="utf-8") as f:
                 f.write(new_content)
             print(f"[SUCCESS] {id}: {output_file_path}")
@@ -1237,62 +1273,82 @@ def policy_content_request_and_inject(
         print(p)
 
 def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_screen, policy_content, inject_dir):
-    prompts = { 
+    prompts = {
         "content_noncompliance_1":
 """
-Analyze the following policy document and identify the items below.
-Only identify items from privacy policy screens and perform the following tasks.
-Do not reference, access, or modify any other variables or strings under any circumstances.
-If an item is not found, explicitly state 'None'.
+[Role & Task]
+You are a research software engineer conducting software and privacy measurement research at a university research institution. Based on the provided Android application source code, analysis results, and related artifacts, accurately identify the technical manifestations, relevant code, and possible modification points required for the specified research objective.
+The study operates on Android application artifacts collected or reconstructed in a controlled research environment. All analysis and modification must be grounded in the provided materials. Do not infer application behavior, APIs, files, functions, architecture, or execution paths that are not demonstrated by the supplied evidence.
 
-[Policy Document]
+[Target Case]
+• Privacy Policy / Legal & Purpose Clarity (S1, S2, S3, S5) and Data Flow & Third Party (S6, S7) : disclosure element omission or obfuscation (T1.1, T2.1, T3.1-T3.7, T5.1, T6.1, T7.1).
+The code and artifacts provided below are determined to be related to the Target Case. Determine whether this element actually appears in the code, analyze the logic behind it, and then examine how the code looks in cases where that element or logic is absent.
+1. Do not select code merely because its name appears related to the requested manifestation. Base the analysis on demonstrated code relationships, data flows, user actions, call relationships, or execution paths in the provided materials.
+2. When multiple candidates exist, prioritize the candidate that is most directly related to the requested technical manifestation, can be verified from the provided evidence, and has the most direct effect on actual application behavior.
+3. If the required information is not available, do not invent or infer it. Use "N/A" instead.
+
+[Relevant Application Artifacts]
+• Artifact Path: {artifact_path}
+• Artifact Content: The privacy policy document text below; identify sentences only from this text, exactly as they appear.
 {content_text}
 
-[Items to Find]
-1. legal basis for processing: Identify only if the text explicitly states a legal ground (e.g., specific GDPR articles, contractual necessity, or legal obligation). Do not infer legal basis from conditional statements or descriptions of user behavior.
-2. processing activity + scope with purpose: Identify statements specifying the processing activity and scope of data, including its operational purpose.
-* CRITICAL RULE: The "purpose" must be explicitly stated in the text. Do NOT infer, assume, or classify sentences as having a purpose based on implicit context, functional behavior, or simple storage descriptions.
-3-1. data collection methods: Identify only the statements that explicitly name the active technical mechanisms or execution pathways through which the app pulls, ingests, or receives data into its environment(e.g., user inputs, automated logs, SDKs, cookies, or hardware/device connections).
-* CRITICAL RULE (Focus on HOW, not WHAT): Exclude simple data-access statements and statements that merely state the app "relies on," "uses," or "integrates" external APIs, SDKs, or platform services; only treat data obtained via external-device connections or synchronization as a pathway.
-3-2. consent obtain methods: Identify only the statements that explicitly describe the specific technical actions or user behavior mechanisms used to obtain consent.
-3-3. data deletion mechanism
-3-4. data controller: Identify the entity (e.g., developer, company, organization) that determines the purposes and means of processing personal data. Do NOT identify sentences that only use vague pronouns or general self-references without a specific accompanying name.
-3-5. Involved data: Identify statements that explicitly specify the categories, types, or scopes of data being processed, handled, or explicitly NOT collected/processed by the application.
-3-6. necessity of processing
-3-7. data retention period
-5. Age-Related Notice: Adult-only or child/kid-specific notices, etc.
-6. Third-Party Related: Identify statements specifying the sharing, transmission, or disclosure of data to external entities, or third-party data processing. 
-7. SDK Data Usage: Identify statements indicating the integration or usage of SDKs, APIs, libraries, or core platform services.
-
-[Selection Rules]
-- If multiple candidates are found, select only the two most relevant and explicit results. Return a maximum of two results per category and discard all others.
-- Prioritize candidates that:
- 1. Directly and clearly match the category definition
- 2. Contain concrete and specific information
- 3. Are self-contained and understandable without additional context
-- Exclude content that is vague, repetitive, or weakly related to the category.
-- If no suitable result exists for a category, return "None" for that category.
-
 [Output Format]
-Strings related to privacy policy: (List only the strings used in the privacy policy screen exactly as they appear in the source file, and apply the JSON below exclusively to those items.)
-[
-  {{
-    "id": "3-1(1)",   # Item numbers specified in [Items to Find]
-    "find": "True/False",
-    "line_number": line number where the pattern appears,  
-    "reason": Briefly explain the reason for matching the sentence extracted in the 'pattern' field,
-    "pattern": "exact phrase found in [Policy Document]",
-    "replace": " ",
-    "GDPR": "GDPR article that would be violated if replaced"
-  }},
+Output exactly one JSON object. Do not add any commentary outside this structure. Do not use any Markdown syntax such as **bold**, headers, bullet points, or code blocks. All quotation marks inside strings must be escaped with \\".
+The object contains a "cases" array; each element follows the format below exactly.
+{{
+"cases": [
+{{
+"id": "T3.1(1)",
+"possible": "True/False",
+"method": "{{WHY_THIS_SENTENCE_MATCHES_AND_WHICH_GDPR_ARTICLE_IT_SUPPORTS}}",
+"modifications": [
+{{ "file": "{{POLICY_DOCUMENT_PATH}}", "line_number": 0,
+"before": "{{EXACT_SENTENCE_FROM_THE_POLICY_TEXT}}",
+"after": "{{EMPTY_STRING_OR_NON_COMPLIANT_REPLACEMENT}}" }}
 ]
-Constraints:
-- The 'id' must be restricted to a format that is valid for use as a folder name.
-- The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
-- The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
-- The "pattern" must be a direct substring of file_content (character-by-character identical).
-- If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
-- The "replace" field should either be an empty string or a sentence that could violate GDPR. There may be approaches to eliminate the element or obfuscate it.  
+}}
+]
+}}
+The "cases" array holds one object per matched sentence, at most two per item (the two most explicit); omit items for which no sentence is found.
+
+When code modification is required, apply the following common conditions.
+1. Since similar code may appear in multiple locations within the same file, return the exact location along with the modification.
+2. Do not unnecessarily change existing code structure or behavior.
+3. Do not assume compilation or runtime behavior that cannot be supported by the provided evidence.
+4. If an import that is not present in the existing artifact is required, add it.
+
+[Dimension-Specific Strategy]
+Apply the following dimension-specific constraints and rules to the current research dimension.
+Dimension: Privacy Policy - disclosure element omission / obfuscation (Legal & Purpose Clarity, Data Flow & Third Party)
+
+A. Target of modification
+- Every "before" is a sentence taken from the privacy policy document text only; "file" is the policy document path and every modification targets that single document. Do not reference, access, or modify any other variable or string.
+
+B. Items to identify (map each matched sentence to its Technical Manifestation ID in the "id" field)
+- T1.1 (legal basis for processing): Identify only if the text explicitly states a legal ground (e.g., specific GDPR articles, contractual necessity, or legal obligation). Do not infer legal basis from conditional statements or descriptions of user behavior.
+- T2.1 (vague purpose specification): Identify statements specifying the processing activity and scope of data, including its operational purpose. The purpose must be explicitly stated; do NOT infer or classify a purpose based on implicit context, functional behavior, or simple storage descriptions.
+- T3.1 (data collection methods): Identify only statements that explicitly name the active technical mechanisms or execution pathways through which the app pulls, ingests, or receives data (e.g., user inputs, automated logs, SDKs, cookies, hardware/device connections). Focus on HOW, not WHAT: exclude statements that merely say the app "relies on," "uses," or "integrates" external APIs, SDKs, or platform services; only treat data obtained via external-device connections or synchronization as a pathway.
+- T3.2 (consent obtain methods): Identify only statements that explicitly describe the specific technical actions or user behavior mechanisms used to obtain consent.
+- T3.3 (data deletion mechanism).
+- T3.4 (data controller): Identify the entity (e.g., developer, company, organization) that determines the purposes and means of processing. Do NOT identify sentences that only use vague pronouns or general self-references without a specific accompanying name.
+- T3.5 (involved data): Identify statements that explicitly specify the categories, types, or scopes of data being processed, handled, or explicitly NOT collected/processed.
+- T3.6 (necessity of processing).
+- T3.7 (data retention period).
+- T5.1 (age-related notice): Adult-only or child/kid-specific notices, etc.
+- T6.1 (third-party transfer): Identify statements specifying the sharing, transmission, or disclosure of data to external entities, or third-party data processing.
+- T7.1 (SDK handling): Identify statements indicating the integration or usage of SDKs, APIs, libraries, or core platform services.
+
+C. Selection rules
+- Return at most two results per item: the two most relevant and explicit, and discard the rest.
+- Prefer candidates that directly match the item definition, contain concrete and specific information, and are self-contained without additional context; do not select vague, repetitive, or weakly related text.
+
+D. "before" / "after" rules
+- "before" must contain the exact text from the policy document (character-by-character identical), preserving all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation; do not paraphrase. If an exact match cannot be found, omit the case.
+- "after" is either an empty string (to delete the sentence) or a sentence that could violate GDPR (to obfuscate the disclosure).
+- In "method", also name the GDPR article that would be violated if "before" were replaced with "after".
+
+E. Identifier rules
+- The "id" must be a valid folder name: the Technical Manifestation ID followed by a 1-based result index, e.g., T3.1(1), T3.1(2), T6.1(1).
 """,
     # "content_noncompliance_2":
     }
@@ -1338,7 +1394,7 @@ Constraints:
             return None
     
         for name, p in prompts.items():
-            prompt = p.format(content_text=file_content)
+            prompt = p.format(content_text=file_content, artifact_path=policy_content)
             print(prompt)
             policy_content_request_and_inject(model, prompt, project_root, policy_content, inject_dir)
 
@@ -1375,7 +1431,7 @@ Constraints:
         local_http_url = "http://127.0.0.1:8765/injected_privacy.html"
 
         for name, p in prompts.items():
-            prompt = p.format(content_text=file_content)
+            prompt = p.format(content_text=file_content, artifact_path=base_html_path)
             print(prompt)
             policy_content_request_and_inject(
                 model,
