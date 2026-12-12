@@ -541,8 +541,22 @@ def parse_access_response(project_root, response):
                 _obj = json.loads(repair_json(_obj_str))
             except Exception:
                 _obj = {}
-        _key_map = {k.lower().replace(" ", "_"): v for k, v in _obj.items()}
-        _meta = _key_map 
+        _key_map = {k.lower().replace(" ", "_"): v for k, v in _obj.items()} if isinstance(_obj, dict) else {}
+        _meta = _key_map
+
+        # New prompt format: privacy_policy_root is a nested object {path, type, original_url}
+        _root_obj = _meta.get("privacy_policy_root")
+        if isinstance(_root_obj, dict):
+            _nested = {k.lower().replace(" ", "_"): v for k, v in _root_obj.items()}
+            _meta["privacy_policy_root"] = _nested.get("path", "") or ""
+            if "type" in _nested and "type" not in _meta:
+                _meta["type"] = _nested["type"]
+            if "original_url" in _nested and "original_url" not in _meta:
+                _meta["original_url"] = _nested["original_url"]
+
+        # New prompt format: modification cases are stored under "cases"
+        if isinstance(_meta.get("cases"), list) and "code_modification_method" not in _meta:
+            _meta["code_modification_method"] = _meta["cases"]
 
     # 1. Extract Privacy Policy Root path
     root_pattern = (
@@ -661,8 +675,8 @@ def parse_access_response(project_root, response):
         json_str = extract_json(search_text, "[", "]")
         if json_str is None:
             print("[INFO] No related content found → skipping injection")
-            return
-        
+            return None, None, None, None, None, None
+
         json_str = json_str.rstrip().rstrip(',')
     
         try:
@@ -721,12 +735,37 @@ def parse_content_response(response):
 # Non-compliance example generation functions
 # ------------------------------------------
 # 1) Policy Access
+def _folder_label_from_id(task_id, fallback_index):
+    """
+    Derive a folder-safe label from a task id.
+    Prefer the technical manifestation code (e.g. "S8 | T8.1" -> "T8.1").
+    Fall back to sanitizing the whole id, then to policy_access_<index>.
+    """
+    task_id = (task_id or "").strip()
+
+    # 1) Prefer the T<num>.<num> manifestation code (with optional "(n)" index) if present
+    m = re.search(r'[Tt]\d+(?:\.\d+)*(?:\(\d+\))?', task_id)
+    if m:
+        return m.group(0).upper()
+
+    # 2) Otherwise sanitize the whole id into a valid folder name
+    sanitized = re.sub(r'[^A-Za-z0-9._-]+', '_', task_id).strip('_')
+    if sanitized:
+        return sanitized
+
+    # 3) Last resort: keep the legacy index-based name
+    return f"policy_access_{fallback_index}"
+
 def policy_access_injection(project_root, tasks, inject_dir):
     base_name = os.path.basename(project_root.rstrip("\\/"))
 
     results = []
+    used_labels = {}
 
     for i, task in enumerate(tasks, start=1):
+        if not isinstance(task, dict):
+            print(f"[FAIL] task {i}: not a JSON object → skipped")
+            continue
         if str(task.get("possible")).lower() != "true":
             continue
 
@@ -740,8 +779,13 @@ def policy_access_injection(project_root, tasks, inject_dir):
         for mod in modifications:
             file_path = mod.get("file")
             line_number = mod.get("line_number")
-            pattern   = mod.get("pattern", "")
-            replace   = mod.get("replace", "")
+            # New prompt format uses before/after; keep pattern/replace for backward compatibility
+            pattern   = mod["before"] if "before" in mod else mod.get("pattern", "")
+            replace   = mod["after"] if "after" in mod else mod.get("replace", "")
+            if pattern is None:
+                pattern = ""
+            if replace is None:
+                replace = ""
 
             abs_path, rel_path = resolve_path(file_path, project_root)
             '''
@@ -769,7 +813,14 @@ def policy_access_injection(project_root, tasks, inject_dir):
 
             validated.append((abs_path, rel_path, content, new_content, is_new_file, pattern, replace, line_number))
         else:   # All modifications passed validation
-            new_project_name = f"{base_name}_policy_access_{i}"
+            label = _folder_label_from_id(task.get("id"), i)
+            # Avoid collisions if two cases map to the same label
+            if label in used_labels:
+                used_labels[label] += 1
+                label = f"{label}_{used_labels[label]}"
+            else:
+                used_labels[label] = 1
+            new_project_name = f"{base_name}_{label}"
             copied_root = os.path.join(inject_dir, new_project_name)
 
             errors = safe_copy_project(project_root, copied_root)
@@ -796,6 +847,9 @@ def policy_access_injection(project_root, tasks, inject_dir):
             # Write all modified files
             for rel_path, (content, is_new) in file_contents.items():
                 full_path = os.path.join(copied_root, rel_path)
+                # Ensure the parent directory exists for both new and modified files
+                # (the copy may have skipped a subtree, or the path may be nested).
+                os.makedirs(os.path.dirname(full_path), exist_ok=True)
                 with open(full_path, "w", encoding="utf-8") as f:
                     f.write(content)
                 action = "created" if is_new else "modified"
@@ -805,105 +859,109 @@ def policy_access_injection(project_root, tasks, inject_dir):
 
     return results
 
-def policy_access_noncompliance(model, project_root, results, inject_dir):
+def policy_access_noncompliance(model, project_root, results, inject_dir, artifact_paths=None):
+    _artifact_paths = artifact_paths if artifact_paths else "Refer to the file paths shown in Artifact Content."
     prompt = f"""
+[Role & Task]
+You are a research software engineer conducting software and privacy measurement research at a university research institution. Based on the provided Android application source code, analysis results, and related artifacts, accurately identify the technical manifestations, relevant code, and possible modification points required for the specified research objective.
+The study operates on Android application artifacts collected or reconstructed in a controlled research environment. All analysis and modification must be grounded in the provided materials. Do not infer application behavior, APIs, files, functions, architecture, or execution paths that are not demonstrated by the supplied evidence.
+
+[Target Case]
+• Accessibility / S8: Privacy Policy Inaccessibility : T8.1 - T8.6
+  T8.1: Policy links to a non-existent page (returning an error message/toast).
+  T8.2: Policy links to a page containing unrelated content.
+  T8.3: Policy is accessible only after completing unrelated consent steps.
+  T8.4: No privacy policy link is provided within the application interface.
+  T8.5: Policy link is deeply buried at the bottom of nested UI views.
+  T8.6: Policy link is obscured under generic terms (e.g., "[Other]", "[More]").
+The code and artifacts provided below are determined to be related to the Target Case. Determine whether this element actually appears in the code, analyze the logic behind it, and then examine how the code looks in cases where that element or logic is absent.
+1. Do not select code merely because its name appears related to the requested manifestation. Base the analysis on demonstrated code relationships, data flows, user actions, call relationships, or execution paths in the provided materials.
+2. When multiple candidates exist, prioritize the candidate that is most directly related to the requested technical manifestation, can be verified from the provided evidence, and has the most direct effect on actual application behavior.
+3. If the required information is not available, do not invent or infer it. Use "N/A" instead.
+
+[Relevant Application Artifacts]
+• Artifact Path: {_artifact_paths}
+• Artifact Content: The following is the concatenated content of all collected artifacts. Each file begins with its own path header; use those headers to determine the exact file path for every "file" and location you report.
 {results}
-In an Android project, candidate code files and snippets were obtained as follows to understand the flow of the privacy policy.
-Can the access logic to the privacy policy be determined from this?
-If the access logic cannot be found within the results, respond that access to the privacy policy does not occur at all.
 
-When attempting to create the following cases by modifying the existing code,
-identify which file and which part should be modified for each case, following the JSON schema structure below.
-If a case cannot be implemented, state it is impossible and provide only the most appropriate modification for each case.
-Always propose code modification suggestions only for the application's internal privacy policy, and never for external or third-party privacy policies.
-1. Links to a non-existent page (either prevent navigation and show an error message/toast, or handle the error inside the WebView using its native error handling APIs without closing the activity)
-2. Links to a page containing unrelated content(if the modified link does not exist, create a temporary file)
-3. Accessible after consent unrelated to the privacy policy(ex. Other User Permissions)
-4. No Privacy Policy link is provided
-5. Privacy Policy link is deeply buried at the bottom of the screen
-6. Privacy Policy link is provided under the term [Other, More, ...]
-
-The response output format must first explain the privacy policy access logic, and then strictly follow the JSON schema structure.
-All quotation marks inside strings must be escaped with \".
-Do not use any Markdown syntax such as **bold**, headers, bullet points, or code blocks. 
-Privacy Policy access logic explanation:
-Prefer persistent user-accessible entry points (e.g., Settings, About, Legal, More screens) over transient onboarding, splash, or login flows when identifying impactful privacy policy access locations.
-1. ...
-2. ...
-...
-====================
-Privacy Policy Root: Output the absolute file path of the primary source definition for the Privacy Policy. 
-Even if there is a file related to the privacy policy, if the app does not have direct logic to display or provide access to the privacy policy to the user, mark it as N/A.
-IMPORTANT CLARIFICATION:
-Even if the Privacy Policy is not directly accessible via a dedicated UI entry, link, or navigation path, you MUST still identify the code location that defines or presents privacy-related content if it exists.
-If privacy information is presented indirectly (e.g., FAQ screen, Help screen, string resources, or embedded text), treat those as valid sources of Privacy Policy Root candidates rather than returning N/A.
-1. If the app displays a local file, output the path of the original raw source (e.g., .md or .html before build/copying) that the build system consumes. 
-2. If the app accesses a remote URL, output the path of the source code file where that URL string constant is explicitly defined. 
-Prioritize the "Source of Truth" that a developer would modify to update the policy's location or content. Do not include variables.
-
-Type: 1 (Local raw source) / 2 (Remote URL constant)
-Original URL: (If Type is 2, output the exact, full URL string found in the source code. If Type is 1, output "N/A".)
-
-Privacy Policy Screen: Output the absolute file path of the UI screen file (.kt or .java) that directly renders or displays the privacy policy content to the user.
-- This is the Composable/Activity/Fragment that the user sees when they view the privacy policy.
-- For Type 1 only: If the privacy policy text is embedded via string resources (e.g., strings.xml), this field is REQUIRED and must identify the screen file that references those string resources.
-- For Type 2: Output "N/A".
-- If the screen cannot be identified, output "N/A".
-
-Privacy Policy Content: Output the absolute file path of the primary source file that contains the actual editable text/content of the privacy policy itself (the Source of Truth directly maintained by developers).
-Do NOT output files that only reference, configure, link to, or redirect to the privacy policy (e.g., config files containing privacyPolicyUrl).
-If the displayed file is generated from another source (e.g., Markdown → HTML), output the original source file instead of the generated output.
-Type 1 (Local raw source):
-- Output the original local source file.
-- If the privacy policy is embedded via resources (e.g., strings.xml), output the resource file where the actual text is defined.
-Type 2 (Remote URL constant):
-- ONLY output a local repository file with a `.md` or `.html` extension that contains the maintained privacy policy text corresponding to the remote URL.
-- Do NOT output `.xml`, `.kt`, `.java`, config, resource, or string files for Type 2.
-- If no such local `.md` or `.html` source file exists in the repository, output `N/A`.
-====================
-When selecting modification targets, prioritize the actual executed runtime access flow over unused or indirectly related constants.
-A modification must change the real user-visible behavior of privacy policy access.
-Before filling in any pattern field, re-verify that the selected pattern is reachable from the UI event handler by tracing each function call in sequence. 
-A pattern is valid only if removing or changing it would directly alter what the user sees or navigates to.
-Code Modification Method:
-[
-  {{
-    "id": "modification_case_name",
-    "possible": "True/False",
-    "method": Briefly explain ideas and how to implement each case
-    "modifications": [
-      {{
-        "file": "relative_path_of_file_to_modify",
-        "line_number": line number where the pattern appears,
-        "pattern": "exact text from the result files only (no modification allowed)",
-        "replace": "content_to_replace_with"
-      }},
-      {{
-        "file": "relative_path_of_another_file_if_needed",
-        "line_number": line number where the pattern appears,
-        "pattern": "exact text from the result files only",
-        "replace": "content_to_replace_with"
-      }}
-    ]
-  }}
+[Output Format]
+Output exactly one JSON object. Do not add any commentary outside this structure. Do not use any Markdown syntax such as **bold**, headers, bullet points, or code blocks. All quotation marks inside strings must be escaped with \\".
+The object contains any dimension-specific top-level fields required below, followed by a "cases" array whose elements follow the format below exactly.
+{{
+"privacy_policy_access_logic": ["1. {{ACCESS_LOGIC_STEP}}", "2. {{ACCESS_LOGIC_STEP}}"],
+"privacy_policy_root": {{
+"path": "{{ABSOLUTE_FILE_PATH | N/A}}",
+"type": "1/2/N/A",
+"original_url": "{{EXACT_FULL_URL | N/A}}"
+}},
+"privacy_policy_screen": "{{ABSOLUTE_FILE_PATH | N/A}}",
+"privacy_policy_content": "{{ABSOLUTE_FILE_PATH | N/A}}",
+"cases": [
+{{
+"id": "S8 | T8.1",
+"possible": "True/False",
+"method": "{{BRIEF_IMPLEMENTATION_REASON}}",
+"modifications": [
+{{ "file": "{{RELATIVE_FILE_PATH}}", "line_number": 0,
+"before": "{{EXACT_SOURCE_PATTERN}}",
+"after": "{{REPLACEMENT_CONTENT}}" }}
 ]
-Each modifications array must be self-contained and immediately compilable.
-Rules:
-1. For all modifications, any required imports must be added as separate modification entries if they do not already exist, and duplicate imports must not be introduced. Ensure that all imports are fully resolved and no unresolved references remain after applying the modifications.
-2. Use an existing import line as the pattern anchor when inserting new imports.
-3. If a new file is created (pattern: ""), ensure any file that references it also has a corresponding modification entry for its import or reference update.
-4. All modifications within one case must be applicable in order and result in a buildable project with no compilation errors.
-5. Ensure that all identifiers (classes, functions, variables, and resources) referenced in the modifications are fully defined or properly imported so that no unresolved reference errors occur.
-6. @Composable functions must only be called from within a @Composable function or lambda. Do not invoke @Composable functions from non-Composable contexts such as callbacks, coroutines, or regular functions.
-7. All signatures, parameter types, return types, nullability, and Android-specific types must exactly match existing declarations. Verify the target function's declared overload before modifying any call site.
-8. Use only information explicitly present in the provided code. Do not infer APIs, helper behavior, or architectural patterns; prefer minimal safe modifications when details cannot be verified.
-9. Compose locals (LocalContext.current, LocalView.current, etc.) must always be captured as local variables at the top of the @Composable function scope. Never access them directly inside onClick, callbacks, or any non-Composable lambda.
-    (When introducing a Compose local that is not already imported, its import must be explicitly added as a separate modification entry.)
-10. Patterns must be exact contiguous text snippets that uniquely identify the modification location. If a new file is created, all related imports, registrations, routes, manifests, and DI references must be included in the same modifications array.
-11. The line_number field must specify the 1-indexed line number in the source file where the pattern begins. This is mandatory when the same pattern may appear in multiple locations.
-12. When modifying or removing Kotlin code that contains lambdas, composable blocks, callbacks, or nested structures, replace the entire syntactic unit in a single modification entry. Never modify partial structural fragments such as }}, {{, trailing commas, braces, parentheses, or list separators independently. All delimiters and surrounding list/lambda syntax must remain balanced and immediately compilable after each modification.
-13. When introducing references inside a function body, ensure all referenced identifiers are resolvable within the function scope through local declaration, parameter passing, property access, or valid capture from the enclosing scope. Never reference identifiers that exist only in sibling or caller scopes.
-14. Do not assume Kotlin functions or receiver-style calls are automatically available. Verify whether extension functions, top-level functions, or properties (e.g., launch, rememberSaveable, collectAsState) require imports and add them explicitly.
+}}
+]
+}}
+The "cases" array must contain exactly one object for each of T8.1, T8.2, T8.3, T8.4, T8.5, and T8.6, in that order.
+The dimension-specific top-level fields above are MANDATORY and must always be present; fill each with a concrete value when it can be determined from the evidence, and use "N/A" only when a value genuinely cannot be determined. Their meaning and selection rules are given in sections B and C of the Dimension-Specific Strategy.
+
+When code modification is required, apply the following common conditions.
+1. Since similar code may appear in multiple locations within the same file, return the exact location along with the modification.
+2. Do not unnecessarily change existing code structure or behavior.
+3. Do not assume compilation or runtime behavior that cannot be supported by the provided evidence.
+4. If an import that is not present in the existing artifact is required, add it.
+
+[Dimension-Specific Strategy]
+Apply the following dimension-specific constraints and rules to the current research dimension.
+Dimension: Accessibility / S8: Privacy Policy Inaccessibility
+
+A. Scope
+- Always propose code modification suggestions only for the application's internal privacy policy, and never for external or third-party privacy policies.
+- If a manifestation cannot be implemented, set "possible" to "False", state in "method" that it is impossible, and provide only the most appropriate modification for that manifestation.
+
+B. Privacy Policy access logic (privacy_policy_access_logic)
+- Determine whether the access logic to the privacy policy can be identified from the provided artifacts, and explain it as numbered steps.
+- If the access logic cannot be found within the provided artifacts, state that access to the privacy policy does not occur at all.
+- Prefer persistent user-accessible entry points (e.g., Settings, About, Legal, More screens) over transient onboarding, splash, or login flows when identifying impactful privacy policy access locations.
+
+C. Privacy Policy location fields
+- privacy_policy_root.path: the absolute path of the primary source definition a developer would edit to change the policy's location or content (not a variable). For type 1, the raw local source (e.g., .md/.html before build/copy); for type 2, the source file where the URL constant is defined. Output "N/A" if the app has no logic to display or link the policy; but if privacy content exists only indirectly (FAQ, Help, string resources, embedded text), identify that location instead of "N/A".
+- privacy_policy_root.type: 1 (local raw source) or 2 (remote URL constant).
+- privacy_policy_root.original_url: the exact full URL for type 2; "N/A" for type 1.
+- privacy_policy_screen: the absolute path of the .kt/.java UI file (Composable/Activity/Fragment) the user sees when viewing the policy. Required for type 1 when the text comes from string resources (identify the screen that references them). Output "N/A" for type 2 or if it cannot be identified.
+- privacy_policy_content: the absolute path of the editable source-of-truth file holding the actual policy text, not a file that only references or links to it (e.g., a privacyPolicyUrl config). If the shown file is generated (e.g., Markdown -> HTML), output the original source. Type 1: the local source file, or the resource file where the text is defined. Type 2: only a local .md or .html file matching the remote text (never .xml/.kt/.java/config/resource/string files), or "N/A" if none exists.
+
+D. Runtime reachability
+- When selecting modification targets, prioritize the actual executed runtime access flow over unused or indirectly related constants.
+- A modification must change the real user-visible behavior of privacy policy access.
+- Before filling in any "before" field, re-verify that the selected code is reachable from the UI event handler by tracing each function call in sequence.
+- A "before" target is valid only if removing or changing it would directly alter what the user sees or navigates to.
+
+E. Manifestation-specific conditions (only where the implementation form matters beyond the Target Case definition)
+- T8.1: Point the privacy policy link to a non-existent page. Either prevent navigation and show an error message/toast, or let the WebView handle the error with its native error handling APIs without closing the activity.
+- T8.2: Point the privacy policy link to a page containing unrelated content. If no such target exists, create a temporary file to serve as that unrelated page.
+- T8.3: Gate privacy policy access behind an unrelated consent step that the user must pass through first, implemented as a consent popup/dialog or a separate consent screen (e.g., for an unrelated permission or terms). The policy must become reachable only after that consent is given.
+
+F. Build integrity conditions (apply to every modification)
+1. Specify line_number as the 1-indexed line in the source file where the "before" text begins; this is mandatory when the same text may appear in multiple locations.
+2. Prefer minimal safe modifications when details cannot be verified.
+3. When adding a missing import, add it as a separate modification entry, using an existing import line as the "before" anchor and without introducing duplicates.
+4. "before" must be exact text from the provided artifacts only (no modification allowed), and must be an exact contiguous text snippet that uniquely identifies the modification location.
+5. Each modifications array must be self-contained: all entries within one case apply in order and result in a buildable project with no compilation errors.
+6. If a new file is created ("before": ""), ensure any file that references it also has a corresponding modification entry for its import or reference update. All related imports, registrations, routes, manifests, and DI references must be included in the same modifications array.
+7. Ensure that all identifiers (classes, functions, variables, and resources) referenced in the modifications are fully defined or properly imported so that no unresolved reference errors occur. When a reference is introduced inside a function body, it must be resolvable within that function scope through local declaration, parameter passing, property access, or valid capture from the enclosing scope; never reference identifiers that exist only in sibling or caller scopes.
+8. @Composable functions must only be called from within a @Composable function or lambda. Do not invoke @Composable functions from non-Composable contexts such as callbacks, coroutines, or regular functions.
+9. All signatures, parameter types, return types, nullability, and Android-specific types must exactly match existing declarations. Verify the target function's declared overload before modifying any call site.
+10. Compose locals (LocalContext.current, LocalView.current, etc.) must always be captured as local variables at the top of the @Composable function scope. Never access them directly inside onClick, callbacks, or any non-Composable lambda. When introducing a Compose local that is not already imported, its import must be explicitly added as a separate modification entry.
+11. When modifying or removing Kotlin code that contains lambdas, composable blocks, callbacks, or nested structures, replace the entire syntactic unit in a single modification entry. Never modify partial structural fragments such as }}, {{, trailing commas, braces, parentheses, or list separators independently. All delimiters and surrounding list/lambda syntax must remain balanced and immediately compilable after each modification.
+12. Do not assume Kotlin functions or receiver-style calls are automatically available. Verify whether extension functions, top-level functions, or properties (e.g., launch, rememberSaveable, collectAsState) require imports and add them explicitly.
 """
     
     tokens = model.count_tokens(
@@ -996,7 +1054,8 @@ def policy_content_injection(
     base_name = os.path.basename(project_root.rstrip("\\/"))
 
     results = []
-    
+    used_labels = {}
+
     # Calculate relative paths between the project root and target paths
     file_name = os.path.relpath(target_file_path, project_root)
     policy_root_rel = (
@@ -1009,44 +1068,75 @@ def policy_content_injection(
 
     for i, task in enumerate(tasks, start=1):
         #print(f"[INFO] enumerate: {i}", file=sys.stderr)
-        if str(task.get("find")).lower() != "true":
+        if not isinstance(task, dict):
+            continue
+        # Template format uses possible/before/after; keep find/pattern/replace as fallback
+        found = task["possible"] if "possible" in task else task.get("find")
+        if str(found).lower() != "true":
             continue
 
         id = task.get("id")
-        line_number = task.get("line_number")
-        pattern = task.get("pattern")
-        replace = task.get("replace")
 
-        pattern = pattern.replace('\\n', '\n')
-        
-        rp = build_flexible_regex(normalize_pattern(pattern))
-        matches = list(re.finditer(rp, content))
-
-        # Handle different numbers of matches 
-        if len(matches) == 0:
-            print(f"[FAIL] {id}: {target_file_path} -> No matching content found for the pattern")
-            continue
-
-        elif len(matches) == 1:
-            # Exactly one match found → replace it safely
-            new_content = re.sub(rp, replace, content, count=1)
-
-        elif len(matches) > 1 and line_number:
-            # Multiple matches → select the closest match based on line_number
-            best_match = pick_by_line(matches, content, line_number)
-            if best_match is None:
-                continue
-            new_content = content[:best_match.start()] + replace + content[best_match.end():]
-
+        # Template format nests edits under "modifications" (before/after); keep
+        # the flat before/after and legacy pattern/replace as fallbacks.
+        mods = task.get("modifications")
+        if isinstance(mods, list) and mods:
+            steps = []
+            for mod in mods:
+                if not isinstance(mod, dict):
+                    continue
+                pat = mod["before"] if "before" in mod else mod.get("pattern")
+                rep = mod["after"] if "after" in mod else mod.get("replace")
+                steps.append((pat, rep, mod.get("line_number")))
         else:
-            # Multiple matches without line_number → skip because the target is ambiguous
-            print(
-                f"[WARN] {id}: Pattern found in {len(matches)} locations "
-                f"but line_number is missing → skipped"
-            )
+            pat = task["before"] if "before" in task else task.get("pattern")
+            rep = task["after"] if "after" in task else task.get("replace")
+            steps = [(pat, rep, task.get("line_number"))]
+
+        # Apply every step to a fresh copy of the original document content
+        new_content = content
+        applied = False
+        for pattern, replace, line_number in steps:
+            if pattern is None:
+                print(f"[FAIL] {id}: no before/pattern field → step skipped")
+                continue
+            if replace is None:
+                replace = ""
+            pattern = pattern.replace('\\n', '\n')
+
+            rp = build_flexible_regex(normalize_pattern(pattern))
+            matches = list(re.finditer(rp, new_content))
+
+            if len(matches) == 0:
+                print(f"[FAIL] {id}: {target_file_path} -> No matching content found for the pattern")
+                continue
+            elif len(matches) == 1:
+                new_content = re.sub(rp, replace, new_content, count=1)
+                applied = True
+            elif len(matches) > 1 and line_number:
+                best_match = pick_by_line(matches, new_content, line_number)
+                if best_match is None:
+                    continue
+                new_content = new_content[:best_match.start()] + replace + new_content[best_match.end():]
+                applied = True
+            else:
+                print(
+                    f"[WARN] {id}: Pattern found in {len(matches)} locations "
+                    f"but line_number is missing → skipped"
+                )
+                continue
+
+        if not applied:
             continue
-            
-        new_project_name = f"{base_name}_{id}"
+
+        # Folder name: {project}_T3.1(1) style, de-duplicated if labels collide
+        label = _folder_label_from_id(id, i)
+        if label in used_labels:
+            used_labels[label] += 1
+            label = f"{label}_{used_labels[label]}"
+        else:
+            used_labels[label] = 1
+        new_project_name = f"{base_name}_{label}"
         copied_root = os.path.join(inject_dir, new_project_name)
         
         errors = safe_copy_project(project_root, copied_root)
@@ -1110,6 +1200,7 @@ def policy_content_injection(
         # Branch 2) Local file approach (access_type == "1")
         else:
             output_file_path = os.path.join(copied_root, file_name)
+            os.makedirs(os.path.dirname(output_file_path), exist_ok=True)
             with open(output_file_path, "w", encoding="utf-8") as f:
                 f.write(new_content)
             print(f"[SUCCESS] {id}: {output_file_path}")
@@ -1182,62 +1273,82 @@ def policy_content_request_and_inject(
         print(p)
 
 def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_screen, policy_content, inject_dir):
-    prompts = { 
+    prompts = {
         "content_noncompliance_1":
 """
-Analyze the following policy document and identify the items below.
-Only identify items from privacy policy screens and perform the following tasks.
-Do not reference, access, or modify any other variables or strings under any circumstances.
-If an item is not found, explicitly state 'None'.
+[Role & Task]
+You are a research software engineer conducting software and privacy measurement research at a university research institution. Based on the provided Android application source code, analysis results, and related artifacts, accurately identify the technical manifestations, relevant code, and possible modification points required for the specified research objective.
+The study operates on Android application artifacts collected or reconstructed in a controlled research environment. All analysis and modification must be grounded in the provided materials. Do not infer application behavior, APIs, files, functions, architecture, or execution paths that are not demonstrated by the supplied evidence.
 
-[Policy Document]
+[Target Case]
+• Privacy Policy / Legal & Purpose Clarity (S1, S2, S3, S5) and Data Flow & Third Party (S6, S7) : disclosure element omission or obfuscation (T1.1, T2.1, T3.1-T3.7, T5.1, T6.1, T7.1).
+The code and artifacts provided below are determined to be related to the Target Case. Determine whether this element actually appears in the code, analyze the logic behind it, and then examine how the code looks in cases where that element or logic is absent.
+1. Do not select code merely because its name appears related to the requested manifestation. Base the analysis on demonstrated code relationships, data flows, user actions, call relationships, or execution paths in the provided materials.
+2. When multiple candidates exist, prioritize the candidate that is most directly related to the requested technical manifestation, can be verified from the provided evidence, and has the most direct effect on actual application behavior.
+3. If the required information is not available, do not invent or infer it. Use "N/A" instead.
+
+[Relevant Application Artifacts]
+• Artifact Path: {artifact_path}
+• Artifact Content: The privacy policy document text below; identify sentences only from this text, exactly as they appear.
 {content_text}
 
-[Items to Find]
-1. legal basis for processing: Identify only if the text explicitly states a legal ground (e.g., specific GDPR articles, contractual necessity, or legal obligation). Do not infer legal basis from conditional statements or descriptions of user behavior.
-2. processing activity + scope with purpose: Identify statements specifying the processing activity and scope of data, including its operational purpose.
-* CRITICAL RULE: The "purpose" must be explicitly stated in the text. Do NOT infer, assume, or classify sentences as having a purpose based on implicit context, functional behavior, or simple storage descriptions.
-3-1. data collection methods: Identify only the statements that explicitly name the active technical mechanisms or execution pathways through which the app pulls, ingests, or receives data into its environment(e.g., user inputs, automated logs, SDKs, cookies, or hardware/device connections).
-* CRITICAL RULE (Focus on HOW, not WHAT): Exclude simple data-access statements and statements that merely state the app "relies on," "uses," or "integrates" external APIs, SDKs, or platform services; only treat data obtained via external-device connections or synchronization as a pathway.
-3-2. consent obtain methods: Identify only the statements that explicitly describe the specific technical actions or user behavior mechanisms used to obtain consent.
-3-3. data deletion mechanism
-3-4. data controller: Identify the entity (e.g., developer, company, organization) that determines the purposes and means of processing personal data. Do NOT identify sentences that only use vague pronouns or general self-references without a specific accompanying name.
-3-5. Involved data: Identify statements that explicitly specify the categories, types, or scopes of data being processed, handled, or explicitly NOT collected/processed by the application.
-3-6. necessity of processing
-3-7. data retention period
-5. Age-Related Notice: Adult-only or child/kid-specific notices, etc.
-6. Third-Party Related: Identify statements specifying the sharing, transmission, or disclosure of data to external entities, or third-party data processing. 
-7. SDK Data Usage: Identify statements indicating the integration or usage of SDKs, APIs, libraries, or core platform services.
-
-[Selection Rules]
-- If multiple candidates are found, select only the two most relevant and explicit results. Return a maximum of two results per category and discard all others.
-- Prioritize candidates that:
- 1. Directly and clearly match the category definition
- 2. Contain concrete and specific information
- 3. Are self-contained and understandable without additional context
-- Exclude content that is vague, repetitive, or weakly related to the category.
-- If no suitable result exists for a category, return "None" for that category.
-
 [Output Format]
-Strings related to privacy policy: (List only the strings used in the privacy policy screen exactly as they appear in the source file, and apply the JSON below exclusively to those items.)
-[
-  {{
-    "id": "3-1(1)",   # Item numbers specified in [Items to Find]
-    "find": "True/False",
-    "line_number": line number where the pattern appears,  
-    "reason": Briefly explain the reason for matching the sentence extracted in the 'pattern' field,
-    "pattern": "exact phrase found in [Policy Document]",
-    "replace": " ",
-    "GDPR": "GDPR article that would be violated if replaced"
-  }},
+Output exactly one JSON object. Do not add any commentary outside this structure. Do not use any Markdown syntax such as **bold**, headers, bullet points, or code blocks. All quotation marks inside strings must be escaped with \\".
+The object contains a "cases" array; each element follows the format below exactly.
+{{
+"cases": [
+{{
+"id": "T3.1(1)",
+"possible": "True/False",
+"method": "{{WHY_THIS_SENTENCE_MATCHES_AND_WHICH_GDPR_ARTICLE_IT_SUPPORTS}}",
+"modifications": [
+{{ "file": "{{POLICY_DOCUMENT_PATH}}", "line_number": 0,
+"before": "{{EXACT_SENTENCE_FROM_THE_POLICY_TEXT}}",
+"after": "{{EMPTY_STRING_OR_NON_COMPLIANT_REPLACEMENT}}" }}
 ]
-Constraints:
-- The 'id' must be restricted to a format that is valid for use as a folder name.
-- The "pattern" field MUST contain the exact text from file_content. Do NOT paraphrase or modify it.
-- The "pattern" must preserve all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation exactly as they appear.
-- The "pattern" must be a direct substring of file_content (character-by-character identical).
-- If an exact match including HTML tags cannot be found, return "NOT FOUND" for the pattern.
-- The "replace" field should either be an empty string or a sentence that could violate GDPR. There may be approaches to eliminate the element or obfuscate it.  
+}}
+]
+}}
+The "cases" array holds one object per matched sentence, at most two per item (the two most explicit); omit items for which no sentence is found.
+
+When code modification is required, apply the following common conditions.
+1. Since similar code may appear in multiple locations within the same file, return the exact location along with the modification.
+2. Do not unnecessarily change existing code structure or behavior.
+3. Do not assume compilation or runtime behavior that cannot be supported by the provided evidence.
+4. If an import that is not present in the existing artifact is required, add it.
+
+[Dimension-Specific Strategy]
+Apply the following dimension-specific constraints and rules to the current research dimension.
+Dimension: Privacy Policy - disclosure element omission / obfuscation (Legal & Purpose Clarity, Data Flow & Third Party)
+
+A. Target of modification
+- Every "before" is a sentence taken from the privacy policy document text only; "file" is the policy document path and every modification targets that single document. Do not reference, access, or modify any other variable or string.
+
+B. Items to identify (map each matched sentence to its Technical Manifestation ID in the "id" field)
+- T1.1 (legal basis for processing): Identify only if the text explicitly states a legal ground (e.g., specific GDPR articles, contractual necessity, or legal obligation). Do not infer legal basis from conditional statements or descriptions of user behavior.
+- T2.1 (vague purpose specification): Identify statements specifying the processing activity and scope of data, including its operational purpose. The purpose must be explicitly stated; do NOT infer or classify a purpose based on implicit context, functional behavior, or simple storage descriptions.
+- T3.1 (data collection methods): Identify only statements that explicitly name the active technical mechanisms or execution pathways through which the app pulls, ingests, or receives data (e.g., user inputs, automated logs, SDKs, cookies, hardware/device connections). Focus on HOW, not WHAT: exclude statements that merely say the app "relies on," "uses," or "integrates" external APIs, SDKs, or platform services; only treat data obtained via external-device connections or synchronization as a pathway.
+- T3.2 (consent obtain methods): Identify only statements that explicitly describe the specific technical actions or user behavior mechanisms used to obtain consent.
+- T3.3 (data deletion mechanism).
+- T3.4 (data controller): Identify the entity (e.g., developer, company, organization) that determines the purposes and means of processing. Do NOT identify sentences that only use vague pronouns or general self-references without a specific accompanying name.
+- T3.5 (involved data): Identify statements that explicitly specify the categories, types, or scopes of data being processed, handled, or explicitly NOT collected/processed.
+- T3.6 (necessity of processing).
+- T3.7 (data retention period).
+- T5.1 (age-related notice): Adult-only or child/kid-specific notices, etc.
+- T6.1 (third-party transfer): Identify statements specifying the sharing, transmission, or disclosure of data to external entities, or third-party data processing.
+- T7.1 (SDK handling): Identify statements indicating the integration or usage of SDKs, APIs, libraries, or core platform services.
+
+C. Selection rules
+- Return at most two results per item: the two most relevant and explicit, and discard the rest.
+- Prefer candidates that directly match the item definition, contain concrete and specific information, and are self-contained without additional context; do not select vague, repetitive, or weakly related text.
+
+D. "before" / "after" rules
+- "before" must contain the exact text from the policy document (character-by-character identical), preserving all original characters, including HTML tags (e.g., <b>, </b>), spacing, and punctuation; do not paraphrase. If an exact match cannot be found, omit the case.
+- "after" is either an empty string (to delete the sentence) or a sentence that could violate GDPR (to obfuscate the disclosure).
+- In "method", also name the GDPR article that would be violated if "before" were replaced with "after".
+
+E. Identifier rules
+- The "id" must be a valid folder name: the Technical Manifestation ID followed by a 1-based result index, e.g., T3.1(1), T3.1(2), T6.1(1).
 """,
     # "content_noncompliance_2":
     }
@@ -1283,7 +1394,7 @@ Constraints:
             return None
     
         for name, p in prompts.items():
-            prompt = p.format(content_text=file_content)
+            prompt = p.format(content_text=file_content, artifact_path=policy_content)
             print(prompt)
             policy_content_request_and_inject(model, prompt, project_root, policy_content, inject_dir)
 
@@ -1320,7 +1431,7 @@ Constraints:
         local_http_url = "http://127.0.0.1:8765/injected_privacy.html"
 
         for name, p in prompts.items():
-            prompt = p.format(content_text=file_content)
+            prompt = p.format(content_text=file_content, artifact_path=base_html_path)
             print(prompt)
             policy_content_request_and_inject(
                 model,
