@@ -1,6 +1,9 @@
 import re
 import os
 import shutil
+from datetime import datetime
+from itertools import count
+from pathlib import Path
 import certifi
 from lxml import etree
 import google.genai as genai
@@ -542,18 +545,8 @@ def query_with_gemini(project_root, instruction):
     
     display_context_summary(context)
     
-def query_with_gemini2(project_root, instruction):
-    """
-    Take an Android project root as input, find policy-agree related files,
-    and query the Gemini API together with the instruction as attached files.
-    
-    Args:
-        project_root (str): Android project root path
-        instruction (str): Instruction to send to Gemini
-    
-    Returns:
-        str: Gemini's response
-    """
+def collect_consent_files(project_root):
+    """Collect the layouts, resources and logic for a consent request."""
     load_dotenv()
     
     print("=== [STEP 1] Finding policy-agree related XML layout files ===")
@@ -561,7 +554,7 @@ def query_with_gemini2(project_root, instruction):
     xml_results = scan_consent(project_root)
     if not xml_results:
         print("No policy agree related XML files found.")
-        return "No policy agree related XML files found."
+        return []
     display_results(xml_results)
     
     print("\n=== [STEP 2] Finding related Java/Kotlin logic files ===")
@@ -611,6 +604,14 @@ def query_with_gemini2(project_root, instruction):
                 files_to_upload.append(custom_view_path)
                 processed_files.add(custom_view_path)
     
+    return files_to_upload
+
+
+def query_with_gemini2(project_root, instruction):
+    """Run a free-form consent instruction using the Markdown response format."""
+    files_to_upload = collect_consent_files(project_root)
+    if not files_to_upload:
+        return "No policy agree related XML files found."
     print(f"Uploading {len(files_to_upload)} files as context.")
     for f in files_to_upload:
         print(f" - {f}")
@@ -1001,27 +1002,99 @@ def parse_instruction_name(instruction):
     return "Instruction_Unknown"
 
 
-def init_modified_project(project_root, instruction):
-    """Copy the original project into a new folder suffixed with the instruction name."""
-    project_root = os.path.normpath(project_root)
-    instruction_name = parse_instruction_name(instruction)
-    base_name = os.path.basename(project_root.rstrip(os.sep))
-    suffix = f"_{instruction_name}"
+def _new_directory(parent, name):
+    for index in count(1):
+        path = parent / (name if index == 1 else f"{name}_{index}")
+        try:
+            path.mkdir()
+            return str(path)
+        except FileExistsError:
+            continue
 
-    # Prevent duplication when the input folder already has the instruction suffix
-    if base_name.endswith(suffix):
-        modified_dir_name = base_name
-    else:
-        modified_dir_name = f"{base_name}{suffix}"
 
-    modified_project_path = os.path.join(os.path.dirname(project_root), modified_dir_name)
+def create_injection_dir(project_root, timestamp=None):
+    root = Path(project_root).resolve(strict=True)
+    stamp = timestamp or datetime.now().strftime("%Y%m%d_%H%M%S")
+    return _new_directory(root.parent, f"injection_{stamp}")
 
-    if os.path.exists(modified_project_path):
-        shutil.rmtree(modified_project_path)
 
-    print(f"Copying original project to {modified_project_path}...")
-    shutil.copytree(project_root, modified_project_path)
-    return modified_project_path
+def copy_mutation_project(project_root, case_id, inject_dir=None):
+    root = Path(project_root).resolve(strict=True)
+    parent = Path(inject_dir or create_injection_dir(root)).resolve()
+    if parent.is_relative_to(root):
+        raise ValueError("The output directory must be outside the source project")
+    parent.mkdir(parents=True, exist_ok=True)
+    label = folder_label_from_id(case_id, 1)
+    destination = _new_directory(parent, f"{root.name}_{label}")
+    errors = safe_copy_project(root, destination)
+    if errors:
+        raise OSError(f"Failed to copy {len(errors)} entries to {destination}: {errors[0]}")
+    return destination
+
+
+EXCLUDE_DIRS = {"build", ".gradle", ".idea", ".cxx", "captures"}
+EXCLUDE_FILES = {".DS_Store"}
+
+
+def folder_label_from_id(task_id, fallback_index):
+    """
+    Derive a folder-safe label from a task id.
+    Prefer the technical manifestation code (e.g. "S8 | T8.1" -> "T8.1").
+    Fall back to sanitizing the whole id, then to policy_access_<index>.
+    """
+    task_id = (task_id or "").strip()
+
+    # 1) Prefer the T<num>.<num> manifestation code (with optional "(n)" index) if present
+    m = re.search(r'[Tt]\d+(?:\.\d+)*(?:\(\d+\))?', task_id)
+    if m:
+        return m.group(0).upper()
+
+    # 2) Otherwise sanitize the whole id into a valid folder name
+    sanitized = re.sub(r'[^A-Za-z0-9._-]+', '_', task_id).strip('_')
+    if sanitized:
+        return sanitized
+
+    # 3) Last resort: keep the legacy index-based name
+    return f"policy_access_{fallback_index}"
+
+
+def safe_copy_project(src_root, dst_root):
+    errors = []
+
+    for root, dirs, files in os.walk(src_root):
+        rel_path = os.path.relpath(root, src_root)
+
+        # Apply EXCLUDE_DIRS only at the top-level directory
+        if rel_path == '.':
+            dirs[:] = [d for d in dirs if d not in EXCLUDE_DIRS]
+
+        dst_dir = os.path.join(dst_root, rel_path)
+
+        try:
+            os.makedirs(dst_dir, exist_ok=True)
+        except Exception as e:
+            errors.append((dst_dir, str(e)))
+            continue
+
+        for file in files:
+            if file in EXCLUDE_FILES:
+                continue
+
+            src_file = os.path.join(root, file)
+            dst_file = os.path.join(dst_dir, file)
+
+            try:
+                shutil.copy2(src_file, dst_file)
+            except Exception as e:
+                errors.append((src_file, dst_file, str(e)))
+
+    return errors
+
+
+def init_modified_project(project_root, instruction, inject_dir=None):
+    """Use the manifestation ID when present and retain legacy free-form labels."""
+    label = instruction if re.search(r"(?i)\bT\d+", instruction) else parse_instruction_name(instruction)
+    return copy_mutation_project(project_root, label, inject_dir)
 
 
 def _execute_modifications(modifications, project_root, modified_project_path, known_file_paths=None):
@@ -1104,7 +1177,7 @@ def apply_modifications_incremental(
     )
 
 
-def apply_modifications(modifications, project_root, instruction, known_file_paths=None):
+def apply_modifications(modifications, project_root, instruction, known_file_paths=None, inject_dir=None):
     """
     Apply the parsed modifications to the project copied into a new folder.
     
@@ -1117,7 +1190,7 @@ def apply_modifications(modifications, project_root, instruction, known_file_pat
     Returns:
         tuple: (modified_project_path, results) - the modified project path and the list of apply results
     """
-    modified_project_path = init_modified_project(project_root, instruction)
+    modified_project_path = init_modified_project(project_root, instruction, inject_dir)
     results = _execute_modifications(
         modifications, project_root, modified_project_path, known_file_paths
     )

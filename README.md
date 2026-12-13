@@ -83,15 +83,22 @@ Based on the sentences labeled by the two experts, we developed the taxonomy fol
 To construct NCIs, run the following command with the path to the selected Android app.
 
 ```bash
-python .\Injection\main.py <project_path>
+cd .\Injection
+python .\main.py <app_source_code_root_path> [--output <output_dir>]
 ```
 
-**Do not include a trailing `\` in `<project_path>`.**
+**Do not include a trailing `\` in `<app_source_code_root_path>`.**
 For example:
 
 ```bash
-python .\Injection\main.py D:\6\AgeCalculator-TrackDates
+python .\main.py "D:\6\AgeCalculator-TrackDates"
 ```
+
+Generated project copies and the run log are saved under
+`Output\<run-timestamp>\`. Consent and DataSend copies are grouped into
+Technical Manifestation folders. Policy copies remain directly under the run
+folder with the Technical Manifestation ID in each project-copy folder name.
+When `--output` is provided, that directory is used as the output root instead.
 
 ### Network Traffic Collector
 
@@ -116,6 +123,9 @@ Or when running the injector directly:
 ```bash
 python .\Injection\dataSendInjection.py <project_path> https://your-endpoint.requestcatcher.com/
 ```
+
+The direct data-send command also saves its project copy under
+`Injection\Output\<run-timestamp>\T14.1\`.
 
 If the URL has no path, events are POSTed to `api/v1/events` on that host. The collector should accept `POST` with a JSON body.
 

@@ -9,3 +9,6 @@ __pycache__/
 *.xlsx
 *.png
 *.txt
+
+# ===== Generated app copies =====
+/Injection/Output/
