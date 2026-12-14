@@ -1,4 +1,3 @@
-
 import os
 from pathlib import Path
 import sys
@@ -6,11 +5,35 @@ import argparse
 from datetime import datetime
 
 from dotenv import load_dotenv
-import google.generativeai as genai
+from google import genai
 
 from linkExample import llm_request_with_links
 from analyseCase import read_csv_with_encodings, run_article_analysis
 from crawlEnforcement import collect_cases_for_country, write_cases_to_csv
+
+
+# -----------------------------------------
+# Gemini model wrapper (google.genai)
+# -----------------------------------------
+class GeminiModel:
+    """
+    Wraps the new google.genai client so code written for the old
+    google.generativeai GenerativeModel (model.generate_content(...))
+    keeps working without changes.
+    """
+
+    def __init__(self, client: genai.Client, model_name: str):
+        self.client = client
+        self.model_name = model_name
+
+    def generate_content(self, contents, generation_config=None, **kwargs):
+        config = kwargs.pop("config", None) or generation_config
+        return self.client.models.generate_content(
+            model=self.model_name,
+            contents=contents,
+            config=config,
+        )
+
 
 # -----------------------------------------
 # Step 0. Set Crawling and Statistical Conditions
@@ -84,10 +107,12 @@ if (mode != "6"):
 # -----------------------------------------
 load_dotenv("./.env")  
 api_key = os.getenv("GOOGLE_API_KEY")
+if not api_key:
+    sys.exit("[EXIT] GOOGLE_API_KEY is not set in ./.env")
 
-genai.configure(api_key=api_key)
+client = genai.Client(api_key=api_key)
 
-model = genai.GenerativeModel(f"models/{model_name}")
+model = GeminiModel(client, model_name)
 
 date_str = datetime.now().strftime("%Y%m%d-%H%M%S")
 
