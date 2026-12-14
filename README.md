@@ -1,3 +1,5 @@
+This repository contains the research artifact for the USENIX Security '27 paper **From Regulation to Software Artifacts: Exploring Real-World Privacy Noncompliance Case Construction for Measurable Privacy Compliance Analysis**.
+
 This project aims to construct a **Privacy Non-compliant Instances(NCIs)**.
 
 The project consists of three main stages:
@@ -148,3 +150,7 @@ If the URL has no path, events are POSTed to `api/v1/events` on that host. The c
 | PlainApp | Kotlin (Jetpack Compose) | 6.5K | F-Droid, Google Play (1M+) |
 
 Based on the app selection criteria, we selected the evaluation apps listed above for evaluation.
+
+## License
+
+This project is licensed under the MIT License.
