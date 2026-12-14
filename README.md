@@ -153,4 +153,4 @@ Based on the app selection criteria, we selected the evaluation apps listed abov
 
 ## License
 
-This project is licensed under the MIT License.
+This project is licensed under the [MIT License](LICENSE).
