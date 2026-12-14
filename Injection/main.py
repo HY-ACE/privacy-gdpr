@@ -6,21 +6,24 @@ from datetime import datetime
 
 from dotenv import load_dotenv
 
+# Gemini model used for all LLM calls in this pipeline
+GEMINI_MODEL = "gemini-2.5-flash"
+
 
 def run_policy(project_root, inject_dir):
     """Return whether policy discovery provided the inputs for this run."""
-    import google.generativeai as genai
+    from google import genai
     from policyFlow import print_results, run_scan
     from policyInjection import policy_access_noncompliance, policy_content_noncompliance
 
     results = run_scan(project_root)
     _, all_file_contents = print_results(results, project_root)
 
-    genai.configure(api_key=os.getenv("GOOGLE_API_KEY"))
-    model = genai.GenerativeModel("models/gemini-2.5-flash")
+    client = genai.Client(api_key=os.getenv("GOOGLE_API_KEY"))
+    model = client.models
 
     policy_root, access_type, original_url, policy_screen, policy_content = (
-        policy_access_noncompliance(model, project_root, all_file_contents, inject_dir)
+        policy_access_noncompliance(model, project_root, all_file_contents, inject_dir, model_name=GEMINI_MODEL)
     )
     if not policy_root:
         print("[INFO] Could not find the Privacy Policy access point.", file=sys.stderr)
@@ -33,6 +36,7 @@ def run_policy(project_root, inject_dir):
     policy_content_noncompliance(
         model, project_root, results, policy_root, access_type,
         original_url, policy_screen, policy_content, inject_dir,
+        model_name=GEMINI_MODEL,
     )
     return True
 

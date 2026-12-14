@@ -859,7 +859,7 @@ def policy_access_injection(project_root, tasks, inject_dir):
 
     return results
 
-def policy_access_noncompliance(model, project_root, results, inject_dir, artifact_paths=None):
+def policy_access_noncompliance(model, project_root, results, inject_dir, artifact_paths=None, model_name=None):
     _artifact_paths = artifact_paths if artifact_paths else "Refer to the file paths shown in Artifact Content."
     prompt = f"""
 [Role & Task]
@@ -965,6 +965,7 @@ F. Build integrity conditions (apply to every modification)
 """
     
     tokens = model.count_tokens(
+        model=model_name,
         contents=prompt,
     ).total_tokens
     print(f"Accees LLM Resquet: {tokens} tokens", file=sys.stderr)
@@ -978,8 +979,8 @@ F. Build integrity conditions (apply to every modification)
 
         try:
             response = model.generate_content(
-                prompt,
-                request_options={"retry": None}  
+                model=model_name,
+                contents=prompt,
             )
             break
 
@@ -1218,8 +1219,10 @@ def policy_content_request_and_inject(
     policy_root_abs: str | None = None,
     original_url: str | None = None,
     replacement_url: str | None = None,
+    model_name=None,
 ):
     tokens = model.count_tokens(
+        model=model_name,
         contents=prompt,
     ).total_tokens
     print(f"Content LLM Resquet: {tokens} tokens", file=sys.stderr)
@@ -1233,8 +1236,8 @@ def policy_content_request_and_inject(
 
         try:
             response = model.generate_content(
-                prompt,
-                request_options={"retry": None}  
+                model=model_name,
+                contents=prompt,
             )
             break
 
@@ -1272,7 +1275,7 @@ def policy_content_request_and_inject(
     for p in paths:
         print(p)
 
-def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_screen, policy_content, inject_dir):
+def policy_content_noncompliance(model, project_root, results, policy_root, access_type, original_url, policy_screen, policy_content, inject_dir, model_name=None):
     prompts = {
         "content_noncompliance_1":
 """
@@ -1396,7 +1399,7 @@ E. Identifier rules
         for name, p in prompts.items():
             prompt = p.format(content_text=file_content, artifact_path=policy_content)
             print(prompt)
-            policy_content_request_and_inject(model, prompt, project_root, policy_content, inject_dir)
+            policy_content_request_and_inject(model, prompt, project_root, policy_content, inject_dir, model_name=model_name)
 
     # 2) remotr URL approach
     elif policy_content and access_type == "2":
@@ -1442,6 +1445,7 @@ E. Identifier rules
                 policy_root_abs=policy_root,
                 original_url=original_url,
                 replacement_url=local_http_url,
+                model_name=model_name,
             )
 
         # 5. Delete the base file used for LLM analysis
