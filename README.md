@@ -80,18 +80,17 @@ python .\label\reliability.py
 Based on the sentences labeled by the two experts, we developed the taxonomy following the methodology proposed by [Nickerson et al.](https://doi.org/10.1057/ejis.2012.26).
 
 ## Part 3. NCIs Construction Pipeline
-To construct NCIs, run the following command with the path to the selected Android app.
+From the project root, where you created .env in Part 0, run the pipeline with the path to the selected Android app’s source code:
 
 ```bash
-cd .\Injection
-python .\main.py <app_source_code_root_path> [--output <output_dir>]
+python .\Injection\main.py <app_source_code_root_path> [--output <output_dir>]
 ```
 
 **Do not include a trailing `\` in `<app_source_code_root_path>`.**
 For example:
 
 ```bash
-python .\main.py "D:\6\AgeCalculator-TrackDates"
+python .\Injection\main.py "D:\6\AgeCalculator-TrackDates"
 ```
 
 Generated project copies and the run log are saved under
